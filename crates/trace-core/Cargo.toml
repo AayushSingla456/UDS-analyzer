@@ -1,0 +1,11 @@
+[package]
+name = "trace-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parsing, ISO-TP reassembly, UDS decoding and analysis for CAN/UDS diagnostic traces"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
