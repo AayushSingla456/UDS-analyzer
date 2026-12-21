@@ -1,0 +1,20 @@
+{
+  "module_name": "CM2450K",
+  "p2_star_unit_ms": 100,
+  "dids": {
+    "86CA": { "name": "Software status", "type": "u32" },
+    "22A7": { "name": "Part number", "type": "ascii" },
+    "B925": { "name": "Identification / version", "type": "ascii" },
+    "0145": { "name": "Example DID (fill in)", "type": "raw" },
+    "1480": { "name": "Example DID (fill in)", "type": "raw" },
+    "84FE": { "name": "Example DID (fill in)", "type": "u32" }
+  },
+  "routines": {
+    "FF00": { "name": "Pre-flash routine (example - verify against module docs)" },
+    "FF01": { "name": "Post-flash routine (example - verify against module docs)" }
+  },
+  "security_levels": {
+    "3": { "name": "Flashing / security level 3 (example)" }
+  },
+  "dtcs": {}
+}

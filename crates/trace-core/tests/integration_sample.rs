@@ -190,10 +190,111 @@ fn analyze_real_sample_trace() {
     assert_eq!(analysis.endpoints.client_id, Some(0x18DA5BF1));
     assert_eq!(analysis.endpoints.server_id, Some(0x18DAF15B));
 
+    // ---- analysis report ---------------------------------------------------
+    let db = trace_core::TraceDb::from_json_str(include_str!(
+        "../../../configs/cm2450k.example.json"
+    ))
+    .expect("example config must be valid JSON");
+    let config = trace_core::AnalysisConfig {
+        p2_star_unit_ms: Some(100),
+        ..Default::default()
+    };
+    let report = trace_core::analysis::analyze(&analysis, Some(&db), &config);
+
+    assert_eq!(report.summary.frames, 410_358);
+    assert_eq!(report.summary.iso_tp_issues, 0);
+    assert_eq!(report.sessions.len(), 2, "extended + programming session");
+    assert_eq!(report.sessions[0].session, Some(0x03));
+    assert_eq!(report.sessions[1].session, Some(0x02));
+    assert_eq!(report.sessions[1].p2_max_ms, Some(1000));
+
+    // security: level 5 rejected, level 3 accepted
+    assert_eq!(report.security_access.len(), 2);
+    let l5 = report.security_access.iter().find(|f| f.level == 5).unwrap();
+    assert!(!l5.accepted);
+    let l3 = report.security_access.iter().find(|f| f.level == 3).unwrap();
+    assert!(l3.accepted);
+    assert_eq!(l3.seed.as_deref(), Some("61 2E 53 6F"));
+
+    // downloads
+    assert_eq!(report.downloads.len(), 4);
+    assert!(report.downloads.iter().all(|d| d.exited_cleanly));
+    assert!(report.downloads.iter().all(|d| d.counter_breaks == 0));
+    assert!(report.downloads.iter().all(|d| d.oversized_blocks == 0));
+    let total_bytes: u64 = report.downloads.iter().map(|d| d.transferred_bytes).sum();
+    assert!(total_bytes > 2_000_000, "firmware image must be multi-MB");
+
+    // anomalies: exactly the one unanswered 0x19 as an error
+    let no_resp: Vec<_> = report
+        .anomalies
+        .iter()
+        .filter(|a| a.kind == "no_response")
+        .collect();
+    assert_eq!(no_resp.len(), 1);
+    assert!(no_resp[0].message.contains("ReadDTCInformation"));
+
+    // timing: single-frame exchanges (TesterPresent, RDBI, ...) answer in
+    // ~280 µs — impossible on real CAN (the request frame alone takes ~222 µs
+    // at 500 kbit/s). Multi-frame requests transmit for tens of ms, so only
+    // the ~260 SF-based exchanges are flagged.
+    assert!(
+        (200..500).contains(&report.timing.implausibly_fast),
+        "expected ~260 implausibly fast SF exchanges, got {}",
+        report.timing.implausibly_fast
+    );
+    // with p2_star_unit_ms = 100 the announced P2* (0x64 -> 10 s) covers all
+    // observed responsePending waits
+    assert_eq!(report.timing.p2_star_violations, 0);
+    assert_eq!(report.timing.p2_violations, 0);
+
+    // DID report: part number + software status via the example DB
+    let part = report.did_reads.iter().find(|d| d.did == 0x22A7).unwrap();
+    assert_eq!(part.name.as_deref(), Some("Part number"));
+    assert!(part
+        .value_ascii
+        .as_deref()
+        .unwrap()
+        .starts_with("CM2450K"));
+    let status = report.did_reads.iter().find(|d| d.did == 0x86CA).unwrap();
+    assert_eq!(status.value_u64, Some(4));
+    // the ~150 unsupported DIDs must show up as negatives
+    let unsupported: usize = report.did_reads.iter().map(|d| d.negatives).sum();
+    assert_eq!(unsupported, 156);
+
     println!(
         "messages: {} | exchanges: {} | frames: {}",
         analysis.messages.len(),
         analysis.exchanges.len(),
         analysis.parsed.frames.len()
     );
+    let errors = report
+        .anomalies
+        .iter()
+        .filter(|a| a.severity == trace_core::analysis::Severity::Error)
+        .count();
+    let warnings = report
+        .anomalies
+        .iter()
+        .filter(|a| a.severity == trace_core::analysis::Severity::Warning)
+        .count();
+    let infos = report
+        .anomalies
+        .iter()
+        .filter(|a| a.severity == trace_core::analysis::Severity::Info)
+        .count();
+    println!(
+        "anomalies: {} total ({} errors, {} warnings, {} infos)",
+        report.anomalies.len(),
+        errors,
+        warnings,
+        infos
+    );
+    for a in report.anomalies.iter().take(8) {
+        println!("  [{:?}] {}: {}", a.severity, a.kind, a.message);
+    }
+
+    // the report must be JSON-serializable (CLI export contract)
+    let json = serde_json::to_string_pretty(&report).expect("report must serialize");
+    assert!(json.contains("CM2450K"));
+    println!("report JSON: {} bytes", json.len());
 }

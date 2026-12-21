@@ -1,11 +1,15 @@
 //! trace-core: parsing, ISO-TP reassembly, UDS decoding and analysis for
 //! CAN/UDS diagnostic traces captured from automotive diagnostic tools.
 
+pub mod analysis;
+pub mod db;
 pub mod isotp;
 pub mod model;
 pub mod parser;
 pub mod uds;
 
+pub use analysis::{analyze, AnalysisConfig, AnalysisReport};
+pub use db::TraceDb;
 pub use isotp::{reassemble, IsoTpMessage, Reassembled};
 pub use model::{format_duration_us, format_timestamp_us, CanFrame};
 pub use parser::{parse_file, ParseError, ParsedTrace};
