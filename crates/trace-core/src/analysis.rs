@@ -12,7 +12,7 @@ use crate::db::TraceDb;
 use crate::isotp::IsoTpIssueKind;
 use crate::uds::decode::DecodedService;
 use crate::uds::tables;
-use crate::uds::{MessageKind, UdsMessage};
+use crate::uds::MessageKind;
 use crate::TraceAnalysis;
 
 /// Formats bytes as space-separated upper-case hex.
@@ -118,6 +118,7 @@ pub struct DownloadSessionReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SlowResponse {
+    pub timestamp_us: u64,
     pub frame_seq: u64,
     pub request_sid: u8,
     pub service: String,
@@ -205,7 +206,7 @@ struct DlState {
 }
 
 fn finish_download(
-    mut st: DlState,
+    st: DlState,
     index: usize,
     anomalies: &mut Vec<Anomaly>,
 ) -> DownloadSessionReport {
@@ -637,6 +638,7 @@ pub fn analyze(
             }
         }
         slowest.push(SlowResponse {
+            timestamp_us: req.start_us(),
             frame_seq: req.tp.start.seq,
             request_sid: req.sid,
             service: req.service_name(),

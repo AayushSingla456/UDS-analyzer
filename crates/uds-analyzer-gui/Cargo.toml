@@ -14,3 +14,4 @@ trace-core = { workspace = true }
 eframe = { workspace = true }
 egui_extras = { workspace = true }
 serde_json = { workspace = true }
+rfd = "0.15"

@@ -2,6 +2,7 @@
 //! decoding and request/response pairing.
 
 pub mod decode;
+pub mod display;
 pub mod tables;
 
 use crate::isotp::IsoTpMessage;
