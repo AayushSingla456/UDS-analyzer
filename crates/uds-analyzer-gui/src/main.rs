@@ -289,6 +289,14 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // Optional: uds-analyzer [trace-file] [db-file.json]
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let initial_trace = args
+        .first()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let initial_db = args.get(1).map(PathBuf::from).filter(|p| p.is_file());
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -299,6 +307,21 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "UDS Trace Analyzer",
         options,
-        Box::new(|_cc| Ok(Box::new(App::default()))),
+        Box::new(move |_cc| {
+            let mut app = App::default();
+            if let Some(path) = initial_db {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(db) = TraceDb::from_json_str(&text) {
+                        app.db_path = Some(path);
+                        app.db = Some(db);
+                    }
+                }
+            }
+            if let Some(path) = initial_trace {
+                app.trace_path = Some(path);
+                app.start_load();
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
