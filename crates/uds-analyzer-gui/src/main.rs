@@ -1,11 +1,298 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod views;
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+
 use eframe::egui;
+use trace_core::{AnalysisConfig, TraceAnalysis, TraceDb};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Messages,
+    Sessions,
+    DidsDtc,
+    Anomalies,
+}
+
+enum LoadResult {
+    Ok(Box<TraceAnalysis>),
+    Err(String),
+}
+
+struct App {
+    trace_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    db: Option<TraceDb>,
+    analysis: Option<Box<TraceAnalysis>>,
+    report: Option<trace_core::AnalysisReport>,
+    loading: bool,
+    load_rx: Option<mpsc::Receiver<LoadResult>>,
+    error: Option<String>,
+    tab: Tab,
+    // message list state
+    filter: String,
+    errors_only: bool,
+    selected: Option<usize>,
+    filter_cache: Option<(String, bool, Vec<usize>)>,
+    // analysis config
+    p2_star_unit: Option<u32>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            trace_path: None,
+            db_path: None,
+            db: None,
+            analysis: None,
+            report: None,
+            loading: false,
+            load_rx: None,
+            error: None,
+            tab: Tab::Overview,
+            filter: String::new(),
+            errors_only: false,
+            selected: None,
+            filter_cache: None,
+            p2_star_unit: None,
+        }
+    }
+}
+
+impl App {
+    fn start_load(&mut self) {
+        let Some(path) = self.trace_path.clone() else {
+            return;
+        };
+        self.loading = true;
+        self.error = None;
+        self.selected = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match trace_core::analyze_file(&path) {
+                Ok(analysis) => LoadResult::Ok(Box::new(analysis)),
+                Err(e) => LoadResult::Err(format!("{}: {e}", path.display())),
+            };
+            let _ = tx.send(result);
+        });
+        self.load_rx = Some(rx);
+    }
+
+    /// Re-runs the (fast) analysis stage over the loaded trace.
+    fn reanalyze(&mut self) {
+        let Some(analysis) = self.analysis.as_ref() else {
+            self.report = None;
+            return;
+        };
+        let config = AnalysisConfig {
+            p2_star_unit_ms: self.p2_star_unit,
+            ..Default::default()
+        };
+        self.report = Some(trace_core::analysis::analyze(
+            analysis,
+            self.db.as_ref(),
+            &config,
+        ));
+        self.selected = None;
+        self.filter_cache = None;
+    }
+
+    fn poll_load(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.load_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(LoadResult::Ok(analysis)) => {
+                self.analysis = Some(analysis);
+                self.loading = false;
+                self.reanalyze();
+            }
+            Ok(LoadResult::Err(msg)) => {
+                self.loading = false;
+                self.error = Some(msg);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // still working — keep polling
+                self.load_rx = Some(rx);
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.loading = false;
+                self.error = Some("loader thread died unexpectedly".into());
+            }
+        }
+    }
+
+    /// Exchange indices matching the current filter (cached).
+    fn filtered_exchanges(&mut self) -> Vec<usize> {
+        let key = (self.filter.clone(), self.errors_only);
+        if let Some((k0, k1, cached)) = &self.filter_cache {
+            if *k0 == key.0 && *k1 == key.1 {
+                return cached.clone();
+            }
+        }
+        let Some(analysis) = &self.analysis else {
+            return Vec::new();
+        };
+        let text = key.0.to_lowercase();
+        let mut out = Vec::new();
+        for (i, ex) in analysis.exchanges.iter().enumerate() {
+            if self.errors_only {
+                let unanswered = ex.expects_response && ex.response.is_none();
+                let negative = ex
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| r.kind == trace_core::MessageKind::NegativeResponse);
+                let alarming_pending = ex.pending.iter().any(|p| p.nrc == Some(0x78));
+                if !(unanswered || negative || alarming_pending) {
+                    continue;
+                }
+            }
+            if !text.is_empty() {
+                let mut hay = String::new();
+                if let Some(req) = &ex.request {
+                    hay.push_str(&trace_core::uds::display::one_line(req));
+                    hay.push(' ');
+                }
+                if let Some(resp) = &ex.response {
+                    hay.push_str(&trace_core::uds::display::one_line(resp));
+                }
+                if !hay.to_lowercase().contains(&text) {
+                    continue;
+                }
+            }
+            out.push(i);
+        }
+        self.filter_cache = Some((key.0, key.1, out.clone()));
+        out
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.set_visuals(egui::Visuals::dark());
+        self.poll_load(&ctx);
+
+        // ---- top bar -----------------------------------------------------
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Open Trace…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Trace files", &["txt", "log", "asc", "blf", "trc", "mfd"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                    {
+                        self.trace_path = Some(path);
+                        self.start_load();
+                    }
+                }
+                if ui.button("Load DB…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JSON database", &["json"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path)
+                            .map_err(|e| format!("cannot read: {e}"))
+                            .and_then(|s| {
+                                TraceDb::from_json_str(&s).map_err(|e| e.to_string())
+                            })
+                        {
+                            Ok(db) => {
+                                self.db = Some(db);
+                                self.db_path = Some(path);
+                                self.error = None;
+                                self.reanalyze();
+                            }
+                            Err(e) => self.error = Some(format!("{}: {e}", path.display())),
+                        }
+                    }
+                }
+                ui.separator();
+                ui.label("P2* unit:");
+                egui::ComboBox::from_id_salt("p2_unit")
+                    .selected_text(match self.p2_star_unit {
+                        None => "auto".to_string(),
+                        Some(1) => "1 ms".to_string(),
+                        Some(100) => "100 ms".to_string(),
+                        Some(n) => format!("{n} ms"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.p2_star_unit, None, "auto");
+                        ui.selectable_value(&mut self.p2_star_unit, Some(1), "1 ms");
+                        ui.selectable_value(&mut self.p2_star_unit, Some(100), "100 ms");
+                    });
+                ui.separator();
+                if self.loading {
+                    ui.add(egui::Spinner::new());
+                    ui.label("loading trace…");
+                } else if let Some(path) = &self.trace_path {
+                    ui.label(path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                    if let Some(report) = &self.report {
+                        ui.label(format!(
+                            "  ·  {} frames · {} exchanges · {}",
+                            report.summary.frames,
+                            report.summary.exchanges,
+                            trace_core::format_duration_us(report.summary.duration_us)
+                        ));
+                        if let Some(name) = self.db.as_ref().and_then(|d| d.module_name.as_ref()) {
+                            ui.label(format!("  ·  module {name}"));
+                        }
+                    }
+                } else {
+                    ui.label("no trace loaded");
+                }
+            });
+            if let Some(err) = &self.error {
+                ui.colored_label(egui::Color32::LIGHT_RED, err);
+            }
+        });
+
+        // ---- empty state ---------------------------------------------------
+        let Some(report) = self.report.clone() else {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.heading("UDS Trace Analyzer");
+                        ui.add_space(12.0);
+                        ui.label("Open a diagnostic trace file to begin.");
+                        ui.label("Supports the diagnostic-tool text format (29-bit CAN + ISO-TP + UDS).");
+                    });
+                });
+            });
+            return;
+        };
+
+        // ---- tabs -----------------------------------------------------------
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
+                ui.selectable_value(&mut self.tab, Tab::Messages, "Messages");
+                ui.selectable_value(&mut self.tab, Tab::Sessions, "Sessions & Flows");
+                ui.selectable_value(&mut self.tab, Tab::DidsDtc, "DIDs & DTCs");
+                ui.selectable_value(&mut self.tab, Tab::Anomalies, "Anomalies");
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Overview => views::overview(ui, &report),
+            Tab::Messages => views::messages(self, ui, &report),
+            Tab::Sessions => views::sessions(ui, &report),
+            Tab::DidsDtc => views::dids_dtc(ui, &report),
+            Tab::Anomalies => views::anomalies(ui, &report),
+        });
+    }
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([900.0, 600.0])
             .with_title("UDS Trace Analyzer"),
         ..Default::default()
     };
@@ -14,16 +301,4 @@ fn main() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::new(App::default()))),
     )
-}
-
-#[derive(Default)]
-struct App {}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("UDS Trace Analyzer");
-            ui.label("Skeleton — the full UI lands in phase 4.");
-        });
-    }
 }

@@ -20,7 +20,33 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
 
 /// One-line summary: `PAYLOAD  | service detail`.
 pub fn one_line(m: &UdsMessage) -> String {
-    let detail = match (&m.kind, &m.decoded) {
+    with_payload(m, &payload_hex(m))
+}
+
+/// Like [`one_line`], but truncates the payload to `max_payload` bytes
+/// (for table rows with limited width).
+pub fn one_line_short(m: &UdsMessage, max_payload: usize) -> String {
+    let p = &m.tp.payload;
+    let payload = if p.len() <= max_payload {
+        payload_hex(m)
+    } else {
+        let head: Vec<String> = p[..max_payload].iter().map(|b| format!("{b:02X}")).collect();
+        format!("{} … ({} B)", head.join(" "), p.len())
+    };
+    with_payload(m, &payload)
+}
+
+fn with_payload(m: &UdsMessage, payload: &str) -> String {
+    let detail = detail_of(m);
+    if detail.is_empty() {
+        payload.to_string()
+    } else {
+        format!("{payload}  | {detail}")
+    }
+}
+
+fn detail_of(m: &UdsMessage) -> String {
+    match (&m.kind, &m.decoded) {
         (MessageKind::NegativeResponse, _) => {
             let nrc = m.nrc.unwrap_or(0);
             format!(
@@ -168,11 +194,5 @@ pub fn one_line(m: &UdsMessage) -> String {
             }
         }
         _ => String::new(),
-    };
-    let payload = payload_hex(m);
-    if detail.is_empty() {
-        payload
-    } else {
-        format!("{payload}  | {detail}")
     }
 }
