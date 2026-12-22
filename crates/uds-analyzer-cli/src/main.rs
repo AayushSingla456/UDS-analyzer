@@ -31,6 +31,9 @@ struct Cli {
     /// List every request/response exchange
     #[arg(short, long)]
     verbose: bool,
+    /// Print every DID read with request/response CAN IDs and frame evidence
+    #[arg(long)]
+    did_history: bool,
 }
 
 fn main() -> ExitCode {
@@ -68,6 +71,43 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", render::summary(&report, db.as_ref()));
+        println!(
+            "Frames classified: {} diagnostic, {} other CAN (retained, not UDS decoded)",
+            report.summary.diagnostic_frames, report.summary.other_can_frames
+        );
+        if cli.did_history {
+            for r in &report.did_history {
+                println!(
+                    "#{} {} {} — {}",
+                    r.order,
+                    r.dids.join(", "),
+                    r.names.join(", "),
+                    r.result
+                );
+                for (label, evidence) in [("REQ", r.request.as_ref()), ("RSP", r.response.as_ref())]
+                {
+                    if let Some(m) = evidence {
+                        println!(
+                            "  {label} {} {} channel {:?} frames {:?}: {}",
+                            trace_core::format_timestamp_us(m.timestamp_us),
+                            m.can_id,
+                            m.channel,
+                            m.frame_counters,
+                            m.payload_hex
+                        );
+                    }
+                }
+                println!(
+                    "  response order {:?}; elapsed {:?} µs; {}",
+                    r.response_order,
+                    r.elapsed_us,
+                    r.interpretation
+                        .as_deref()
+                        .or(r.value_hex.as_deref())
+                        .unwrap_or("")
+                );
+            }
+        }
         if cli.verbose {
             print!("\n{}", render::exchanges(&analysis));
         }

@@ -151,8 +151,7 @@ pub fn read_dtc_sub_name(sub: u8) -> String {
 pub fn format_dtc(b0: u8, b1: u8, b2: u8) -> String {
     const LETTERS: [&str; 4] = ["P", "C", "B", "U"];
     let letter = LETTERS[((b0 >> 6) & 0x03) as usize];
-    let digits =
-        ((b0 & 0x3F) as u32) << 10 | (b1 as u32) << 2 | ((b2 >> 6) as u32);
+    let digits = ((b0 & 0x3F) as u32) << 10 | (b1 as u32) << 2 | ((b2 >> 6) as u32);
     format!("{letter}{digits:04X}")
 }
 
@@ -177,7 +176,10 @@ mod tests {
         assert_eq!(describe_sid(0x62), "ReadDataByIdentifier (response)");
         assert_eq!(describe_sid(0x7F), "NegativeResponse");
         assert_eq!(nrc_name(0x31), Some("requestOutOfRange"));
-        assert_eq!(nrc_name(0x78), Some("requestCorrectlyReceivedResponsePending"));
+        assert_eq!(
+            nrc_name(0x78),
+            Some("requestCorrectlyReceivedResponsePending")
+        );
         assert_eq!(nrc_name(0x05), None);
     }
 

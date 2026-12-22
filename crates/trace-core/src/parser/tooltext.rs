@@ -25,6 +25,7 @@ pub struct ToolTextParser;
 
 #[derive(Default)]
 struct LineState {
+    layout: Option<(usize, usize)>,
     prev_ts: Option<u64>,
     /// Added to every raw timestamp to compensate for day wraps (86400 s each).
     day_offset: u64,
@@ -109,10 +110,7 @@ impl ToolTextParser {
         if line.is_empty() {
             return Ok(None);
         }
-        let err = |msg: String| ParseError::Line {
-            line: line_no,
-            msg,
-        };
+        let err = |msg: String| ParseError::Line { line: line_no, msg };
 
         // --- frame counter ---
         let colon = line
@@ -131,8 +129,8 @@ impl ToolTextParser {
         let rest = rest
             .strip_prefix('@')
             .ok_or_else(|| err("expected '@' before timestamp".into()))?;
-        let (ts_str, after_ts) = Self::split_timestamp(rest)
-            .ok_or_else(|| err("malformed timestamp".into()))?;
+        let (ts_str, after_ts) =
+            Self::split_timestamp(rest).ok_or_else(|| err("malformed timestamp".into()))?;
         let raw_ts =
             Self::parse_timestamp(ts_str).ok_or_else(|| err("malformed timestamp".into()))?;
         let rest = after_ts;
@@ -160,31 +158,47 @@ impl ToolTextParser {
         }
 
         // --- id / data split ---
-        let (channel, id_bytes): (Option<u8>, &[u8]) = match bytes.len() {
-            13 => (Some(bytes[0]), &bytes[1..5]),
-            12 => (None, &bytes[0..4]),
-            11 => (Some(bytes[0]), &bytes[1..3]),
-            10 => (None, &bytes[0..2]),
-            n => {
-                return Err(err(format!(
-                    "unexpected frame size: {n} bytes (expected 10-13)"
-                )))
-            }
+        // Accelera export: flag + four-byte identifier + variable CAN payload.
+        // Keep the legacy full-frame layouts, locking the layout for this file
+        // so short records cannot be mistaken for another identifier width.
+        let (offset, width) = match state.layout {
+            Some(layout) => layout,
+            None if bytes.len() >= 5 && bytes[0] == 1 && bytes[1] <= 0x1F
+                && u16::from_be_bytes([bytes[1], bytes[2]]) > 0x7FF => (1, 4),
+            None => match bytes.len() {
+                13 => (1, 4),
+                12 => (0, 4),
+                11 => (1, 2),
+                10 => (0, 2),
+                5..=9 if bytes[0] == 1 && bytes[1] <= 0x1F => (1, 4),
+                _ => return Err(err("cannot determine CAN layout; expected Accelera flag + 4-byte ID or a full legacy frame".into())),
+            },
         };
+        let header = offset + width;
+        if bytes.len() < header || bytes.len() > header + 8 {
+            return Err(err(format!(
+                "invalid CAN record length {}; expected header {header} plus 0–8 data bytes",
+                bytes.len()
+            )));
+        }
+        state.layout = Some((offset, width));
+        let channel = (offset == 1).then_some(bytes[0]);
+        let id_bytes = &bytes[offset..header];
         let extended = id_bytes.len() == 4;
         let id = if extended {
             u32::from_be_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]])
         } else {
             u32::from_be_bytes([0, 0, id_bytes[0], id_bytes[1]])
         };
-        if extended && id >= 0x2000_0000 {
+        if (extended && id >= 0x2000_0000) || (!extended && id > 0x7FF) {
             return Err(err(format!(
                 "29-bit identifier 0x{id:08X} exceeds the 29-bit range"
             )));
         }
-        let data = bytes[bytes.len() - 8..].to_vec();
+        let data = bytes[header..].to_vec();
 
         let mut frame = CanFrame::new(seq, ts, id, extended, data);
+        frame.source_line = Some(line_no);
         frame.channel = channel;
         Ok(Some(frame))
     }
@@ -217,11 +231,7 @@ impl TraceParser for ToolTextParser {
         }
     }
 
-    fn parse(
-        &self,
-        first_line: &str,
-        reader: &mut dyn BufRead,
-    ) -> Result<ParsedTrace, ParseError> {
+    fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError> {
         let mut state = LineState::default();
         let mut frames: Vec<CanFrame> = Vec::with_capacity(1 << 16);
         let mut total = 0u64;
@@ -262,10 +272,19 @@ mod tests {
 
     #[test]
     fn timestamps() {
-        assert_eq!(ToolTextParser::parse_timestamp("00:23:20.688369"), Some(1_400_688_369));
+        assert_eq!(
+            ToolTextParser::parse_timestamp("00:23:20.688369"),
+            Some(1_400_688_369)
+        );
         assert_eq!(ToolTextParser::parse_timestamp("00:00:00"), Some(0));
-        assert_eq!(ToolTextParser::parse_timestamp("01:00:00.5"), Some(3_600_500_000));
-        assert_eq!(ToolTextParser::parse_timestamp("23:59:59.999999"), Some(86_399_999_999));
+        assert_eq!(
+            ToolTextParser::parse_timestamp("01:00:00.5"),
+            Some(3_600_500_000)
+        );
+        assert_eq!(
+            ToolTextParser::parse_timestamp("23:59:59.999999"),
+            Some(86_399_999_999)
+        );
         assert_eq!(ToolTextParser::parse_timestamp("24:00:00"), None);
         assert_eq!(ToolTextParser::parse_timestamp("00:60:00"), None);
         assert_eq!(ToolTextParser::parse_timestamp("12:00"), None);

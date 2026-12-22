@@ -10,6 +10,9 @@ use serde::Serialize;
 
 use crate::db::TraceDb;
 use crate::isotp::IsoTpIssueKind;
+use crate::j1939;
+use crate::model::CanFrame;
+use crate::uds::addressing::DiagnosticSelection;
 use crate::uds::decode::DecodedService;
 use crate::uds::tables;
 use crate::uds::MessageKind;
@@ -50,7 +53,68 @@ impl Default for AnalysisConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CanIdCount {
+    pub id: String,
+    pub extended: bool,
+    pub frames: usize,
+}
+
+/// Per-CAN-identifier traffic statistics. Works for any CAN trace, even when
+/// no UDS diagnostics are present.
+#[derive(Debug, Clone, Serialize)]
+pub struct CanIdReport {
+    pub id: u32,
+    pub id_hex: String,
+    pub extended: bool,
+    pub frames: usize,
+    pub dlc: usize,
+    pub first_us: u64,
+    pub last_us: u64,
+    pub avg_gap_us: Option<u64>,
+    pub min_gap_us: Option<u64>,
+    pub max_gap_us: Option<u64>,
+    /// Timestamp at which the largest gap ended.
+    pub max_gap_at_us: Option<u64>,
+    /// Number of frames whose payload differs from the previous frame of this ID.
+    pub payload_changes: usize,
+    pub last_payload_hex: String,
+    /// True when a long-running ID never changes its payload.
+    pub frozen_payload: bool,
+    pub is_diagnostic: bool,
+    pub j1939_pgn: Option<u32>,
+    pub j1939_pgn_name: Option<String>,
+    pub source_address: Option<u8>,
+    pub destination_address: Option<u8>,
+    pub j1939_signals: Vec<String>,
+}
+
+/// Aggregated J1939 DM1/DM2 fault code seen in the trace.
+#[derive(Debug, Clone, Serialize)]
+pub struct J1939DtcReport {
+    pub pgn: u32,
+    pub source_address: u8,
+    pub spn: u32,
+    pub fmi: u8,
+    pub oc: u8,
+    pub cm: bool,
+    pub lamps: String,
+    pub occurrences: usize,
+    pub first_us: u64,
+    pub last_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TraceSummary {
+    pub diagnostic_frames: usize,
+    pub other_can_frames: usize,
+    pub diagnostic_method: String,
+    pub distinct_can_ids: usize,
+    /// Most active CAN identifiers in the trace (top 32).
+    pub can_ids: Vec<CanIdCount>,
+    /// Non-diagnostic 29-bit frames interpreted with the J1939 identifier layout.
+    pub j1939_frames: usize,
+    /// Distinct J1939 PGNs among non-diagnostic 29-bit frames.
+    pub j1939_pgns: usize,
     pub format: String,
     pub frames: usize,
     pub uds_messages: usize,
@@ -180,6 +244,7 @@ pub struct DtcReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AnalysisReport {
+    pub did_history: Vec<crate::uds::history::DidOccurrence>,
     pub summary: TraceSummary,
     pub sessions: Vec<SessionEvent>,
     pub security_access: Vec<SecurityAccessFlow>,
@@ -188,6 +253,10 @@ pub struct AnalysisReport {
     pub anomalies: Vec<Anomaly>,
     pub did_reads: Vec<DidReadReport>,
     pub dtcs: Vec<DtcReport>,
+    /// Per-ID statistics for every CAN identifier in the trace.
+    pub can_traffic: Vec<CanIdReport>,
+    /// SAE J1939 DM1/DM2 fault codes (single-frame messages).
+    pub j1939_dtcs: Vec<J1939DtcReport>,
 }
 
 struct DlState {
@@ -267,7 +336,7 @@ fn finish_download(
 }
 
 /// Interprets a DID data record per the database entry (or heuristically).
-fn interpret_value(
+pub(crate) fn interpret_value(
     value: Option<&Vec<u8>>,
     value_type: crate::db::DidValueType,
 ) -> (Option<String>, Option<u64>) {
@@ -278,7 +347,11 @@ fn interpret_value(
     let as_ascii = || {
         let s: String = v.iter().map(|b| *b as char).collect();
         let trimmed = s.trim_end_matches('\0');
-        Some(if trimmed.is_empty() { s } else { trimmed.to_string() })
+        Some(if trimmed.is_empty() {
+            s
+        } else {
+            trimmed.to_string()
+        })
     };
     let as_int = |n: usize| -> Option<u64> {
         if v.len() != n {
@@ -303,8 +376,10 @@ fn interpret_value(
             let trimmed_len = v.iter().rposition(|b| *b != 0).map(|p| p + 1).unwrap_or(0);
             if trimmed_len > 0 && v[..trimmed_len].iter().all(|b| (0x20..=0x7E).contains(b)) {
                 (as_ascii(), None)
-            } else if let Some(x) =
-                as_int(4).or_else(|| as_int(2)).or_else(|| as_int(1)).or_else(|| as_int(8))
+            } else if let Some(x) = as_int(4)
+                .or_else(|| as_int(2))
+                .or_else(|| as_int(1))
+                .or_else(|| as_int(8))
             {
                 (None, Some(x))
             } else {
@@ -312,6 +387,180 @@ fn interpret_value(
             }
         }
     }
+}
+
+fn format_can_id(id: u32, extended: bool) -> String {
+    if extended {
+        format!("0x{id:08X}")
+    } else {
+        format!("0x{id:03X}")
+    }
+}
+
+struct CanIdAcc {
+    extended: bool,
+    id: u32,
+    frames: usize,
+    first_us: u64,
+    last_us: u64,
+    prev_ts: Option<u64>,
+    min_gap_us: Option<u64>,
+    max_gap_us: Option<u64>,
+    max_gap_at_us: Option<u64>,
+    sum_gap_us: u128,
+    gap_count: u64,
+    prev_data: Vec<u8>,
+    last_data: Vec<u8>,
+    payload_changes: usize,
+    is_diagnostic: bool,
+}
+
+fn build_can_traffic(
+    frames: &[CanFrame],
+    diagnostic: &DiagnosticSelection,
+) -> (Vec<CanIdReport>, usize, usize) {
+    let mut map: BTreeMap<(bool, u32), CanIdAcc> = BTreeMap::new();
+    for f in frames {
+        let acc = map.entry((f.extended, f.id)).or_insert_with(|| CanIdAcc {
+            extended: f.extended,
+            id: f.id,
+            frames: 0,
+            first_us: f.timestamp_us,
+            last_us: f.timestamp_us,
+            prev_ts: None,
+            min_gap_us: None,
+            max_gap_us: None,
+            max_gap_at_us: None,
+            sum_gap_us: 0,
+            gap_count: 0,
+            prev_data: Vec::new(),
+            last_data: Vec::new(),
+            payload_changes: 0,
+            is_diagnostic: diagnostic.includes(f.id),
+        });
+        if acc.frames > 0 && acc.prev_data != f.data {
+            acc.payload_changes += 1;
+        }
+        acc.frames += 1;
+        if let Some(prev) = acc.prev_ts {
+            let gap = f.timestamp_us.saturating_sub(prev);
+            acc.min_gap_us = Some(acc.min_gap_us.map_or(gap, |m| m.min(gap)));
+            if acc.max_gap_us.is_none_or(|m| gap > m) {
+                acc.max_gap_us = Some(gap);
+                acc.max_gap_at_us = Some(f.timestamp_us);
+            }
+            acc.sum_gap_us += u128::from(gap);
+            acc.gap_count += 1;
+        }
+        acc.prev_ts = Some(f.timestamp_us);
+        acc.prev_data.clear();
+        acc.prev_data.extend_from_slice(&f.data);
+        acc.last_data.clear();
+        acc.last_data.extend_from_slice(&f.data);
+        acc.last_us = f.timestamp_us;
+        acc.is_diagnostic = diagnostic.includes(f.id);
+    }
+
+    let mut j1939_frames = 0usize;
+    let mut pgns = std::collections::BTreeSet::new();
+    let mut out: Vec<CanIdReport> = map
+        .into_values()
+        .map(|acc| {
+            let is_j1939 = acc.extended && !acc.is_diagnostic;
+            let (pgn, pgn_name, sa, da, signals) = if is_j1939 {
+                let p = j1939::pgn(acc.id);
+                j1939_frames += acc.frames;
+                pgns.insert(p);
+                (
+                    Some(p),
+                    j1939::pgn_name(p).map(str::to_string),
+                    Some(j1939::source_address(acc.id)),
+                    j1939::destination_address(acc.id),
+                    j1939::decode_signals(acc.id, &acc.last_data),
+                )
+            } else {
+                (None, None, None, None, Vec::new())
+            };
+            let avg_gap_us = if acc.gap_count > 0 {
+                Some((acc.sum_gap_us / u128::from(acc.gap_count)) as u64)
+            } else {
+                None
+            };
+            let frozen_payload = acc.frames >= 20
+                && acc.payload_changes == 0
+                && acc.last_us.saturating_sub(acc.first_us) >= 2_000_000;
+            CanIdReport {
+                id: acc.id,
+                id_hex: format_can_id(acc.id, acc.extended),
+                extended: acc.extended,
+                frames: acc.frames,
+                dlc: acc.last_data.len(),
+                first_us: acc.first_us,
+                last_us: acc.last_us,
+                avg_gap_us,
+                min_gap_us: acc.min_gap_us,
+                max_gap_us: acc.max_gap_us,
+                max_gap_at_us: acc.max_gap_at_us,
+                payload_changes: acc.payload_changes,
+                last_payload_hex: hex_bytes(&acc.last_data),
+                frozen_payload,
+                is_diagnostic: acc.is_diagnostic,
+                j1939_pgn: pgn,
+                j1939_pgn_name: pgn_name,
+                source_address: sa,
+                destination_address: da,
+                j1939_signals: signals,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.frames.cmp(&a.frames).then(a.id_hex.cmp(&b.id_hex)));
+    (out, j1939_frames, pgns.len())
+}
+
+fn collect_j1939_dtcs(
+    frames: &[CanFrame],
+    diagnostic: &DiagnosticSelection,
+) -> Vec<J1939DtcReport> {
+    let mut agg: BTreeMap<(u32, u8, u32, u8, u8, bool), J1939DtcReport> = BTreeMap::new();
+    for f in frames {
+        if !f.extended || diagnostic.includes(f.id) {
+            continue;
+        }
+        let p = j1939::pgn(f.id);
+        if p != 0xFECA && p != 0xFECB {
+            continue;
+        }
+        let lamps_byte = f.data.first().copied().unwrap_or(0);
+        let lamps = j1939::lamp_summary(lamps_byte);
+        let sa = j1939::source_address(f.id);
+        for fault in j1939::decode_dm_faults(&f.data, lamps_byte) {
+            let key = (p, sa, fault.spn, fault.fmi, fault.oc, fault.cm);
+            let e = agg.entry(key).or_insert_with(|| J1939DtcReport {
+                pgn: p,
+                source_address: sa,
+                spn: fault.spn,
+                fmi: fault.fmi,
+                oc: fault.oc,
+                cm: fault.cm,
+                lamps: lamps.clone(),
+                occurrences: 0,
+                first_us: f.timestamp_us,
+                last_us: f.timestamp_us,
+            });
+            e.occurrences += 1;
+            e.first_us = e.first_us.min(f.timestamp_us);
+            e.last_us = e.last_us.max(f.timestamp_us);
+            e.lamps = lamps.clone();
+        }
+    }
+    let mut out: Vec<J1939DtcReport> = agg.into_values().collect();
+    out.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then(a.spn.cmp(&b.spn))
+            .then(a.source_address.cmp(&b.source_address))
+    });
+    out
 }
 
 /// Runs the full analysis over a parsed trace.
@@ -348,7 +597,9 @@ pub fn analyze(
                             .unwrap_or_else(|| format!("0x{n:02X}"))
                     })
                     .unwrap_or_else(|| "0x??".to_string());
-                *negative_responses.entry(format!("{req} {nrc}")).or_default() += 1;
+                *negative_responses
+                    .entry(format!("{req} {nrc}"))
+                    .or_default() += 1;
             }
             MessageKind::PositiveResponse => {}
         }
@@ -361,7 +612,32 @@ pub fn analyze(
         .sum::<usize>()
         + analysis.reassembled.issues.len();
 
+    let diagnostic_frames = frames
+        .iter()
+        .filter(|f| analysis.diagnostic.includes(f.id))
+        .count();
+    let (can_traffic, j1939_frames, j1939_pgns) = build_can_traffic(frames, &analysis.diagnostic);
+    let j1939_dtcs = collect_j1939_dtcs(frames, &analysis.diagnostic);
+    let distinct_can_ids = can_traffic.len();
+    let mut can_ids: Vec<CanIdCount> = can_traffic
+        .iter()
+        .take(32)
+        .map(|c| CanIdCount {
+            id: c.id_hex.clone(),
+            extended: c.extended,
+            frames: c.frames,
+        })
+        .collect();
+    can_ids.truncate(32);
+
     let summary = TraceSummary {
+        diagnostic_frames,
+        other_can_frames: frames.len() - diagnostic_frames,
+        diagnostic_method: analysis.diagnostic.method.clone(),
+        distinct_can_ids,
+        can_ids,
+        j1939_frames,
+        j1939_pgns,
         format: analysis.parsed.format.to_string(),
         frames: frames.len(),
         uds_messages: analysis.messages.len(),
@@ -490,7 +766,9 @@ pub fn analyze(
                 _ => None,
             };
             let (outcome, accepted) = match &ex.response {
-                Some(r) if r.kind == MessageKind::PositiveResponse => ("accepted".to_string(), true),
+                Some(r) if r.kind == MessageKind::PositiveResponse => {
+                    ("accepted".to_string(), true)
+                }
                 Some(r) => (
                     r.nrc_name()
                         .map(|n| format!("rejected: {n}"))
@@ -591,7 +869,8 @@ pub fn analyze(
                         kind: "exit_without_download".to_string(),
                         timestamp_us: Some(m.start_us()),
                         frame_seq: Some(m.tp.start.seq),
-                        message: "RequestTransferExit without a preceding RequestDownload".to_string(),
+                        message: "RequestTransferExit without a preceding RequestDownload"
+                            .to_string(),
                     }),
                 }
             }
@@ -687,7 +966,9 @@ pub fn analyze(
         match &ex.response {
             Some(r) if r.kind == MessageKind::PositiveResponse => {
                 if let Some(DecodedService::ReadDataByIdentifier(d)) = &r.decoded {
-                    agg.last_value = d.value.clone();
+                    if req.tp.payload.len() == 3 && r.tp.complete {
+                        agg.last_value = d.value.clone();
+                    }
                 }
             }
             Some(_) => agg.negatives += 1,
@@ -701,7 +982,10 @@ pub fn analyze(
             Some(e) => format!("{:?}", e.value_type).to_lowercase(),
             None => "auto".to_string(),
         };
-        let (ascii, int) = interpret_value(agg.last_value.as_ref(), entry.map(|e| e.value_type).unwrap_or_default());
+        let (ascii, int) = interpret_value(
+            agg.last_value.as_ref(),
+            entry.map(|e| e.value_type).unwrap_or_default(),
+        );
         did_reads.push(DidReadReport {
             did,
             name: entry.and_then(|e| e.name.clone()),
@@ -889,6 +1173,69 @@ pub fn analyze(
         });
     }
 
+    // ---- generic CAN traffic anomalies (non-diagnostic IDs) --------------------
+    let mut frozen_ids: Vec<&CanIdReport> = Vec::new();
+    for c in &can_traffic {
+        if c.is_diagnostic {
+            continue;
+        }
+        let label = match c.j1939_pgn {
+            Some(p) => match &c.j1939_pgn_name {
+                Some(name) => format!("{} (PGN 0x{p:04X}, {name})", c.id_hex),
+                None => format!("{} (PGN 0x{p:04X})", c.id_hex),
+            },
+            None => c.id_hex.clone(),
+        };
+        if c.frozen_payload {
+            frozen_ids.push(c);
+        }
+        if c.frames >= 20 {
+            if let (Some(avg), Some(max)) = (c.avg_gap_us, c.max_gap_us) {
+                if avg > 0 && max > avg.saturating_mul(10) && max >= 1_000_000 {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Warning,
+                        kind: "can_gap".to_string(),
+                        timestamp_us: c.max_gap_at_us,
+                        frame_seq: None,
+                        message: format!(
+                            "CAN ID {label} had a {} gap (typical period {}) — possible missing frames or timeout",
+                            crate::format_duration_us(max),
+                            crate::format_duration_us(avg)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    if !frozen_ids.is_empty() {
+        let mut names: Vec<String> = frozen_ids
+            .iter()
+            .take(6)
+            .map(|c| {
+                c.j1939_pgn
+                    .map(|p| match &c.j1939_pgn_name {
+                        Some(name) => format!("{} (PGN 0x{p:04X}, {name})", c.id_hex),
+                        None => format!("{} (PGN 0x{p:04X})", c.id_hex),
+                    })
+                    .unwrap_or_else(|| c.id_hex.clone())
+            })
+            .collect();
+        if frozen_ids.len() > names.len() {
+            names.push(format!("… {} more", frozen_ids.len() - names.len()));
+        }
+        anomalies.push(Anomaly {
+            severity: Severity::Info,
+            kind: "can_frozen_payload".to_string(),
+            timestamp_us: None,
+            frame_seq: None,
+            message: format!(
+                "{} CAN ID(s) sent identical payloads for their entire capture (possible frozen signals): {}",
+                frozen_ids.len(),
+                names.join(", ")
+            ),
+        });
+    }
+
     // sort: severity descending, then by timestamp
     anomalies.sort_by(|a, b| {
         b.severity
@@ -897,6 +1244,7 @@ pub fn analyze(
     });
 
     AnalysisReport {
+        did_history: crate::uds::history::build(&analysis.exchanges, db),
         summary,
         sessions,
         security_access: security,
@@ -905,6 +1253,8 @@ pub fn analyze(
         anomalies,
         did_reads,
         dtcs,
+        can_traffic,
+        j1939_dtcs,
     }
 }
 
@@ -923,11 +1273,13 @@ mod tests {
     }
 
     fn build(frames: Vec<CanFrame>) -> TraceAnalysis {
+        let diagnostic = crate::uds::addressing::detect(&frames);
         let reassembled = crate::isotp::reassemble(&frames);
         let messages = classify(&reassembled.messages);
         let exchanges = build_exchanges(&messages);
         let endpoints = endpoints(&messages);
         TraceAnalysis {
+            diagnostic,
             parsed: ParsedTrace {
                 format: "test",
                 frames: frames.clone(),
@@ -945,8 +1297,18 @@ mod tests {
     fn no_response_anomaly_and_fast_timing() {
         let frames = vec![
             frame(1, 0, T, &[0x03, 0x19, 0x02, 0xFF, 0x55, 0x55, 0x55, 0x55]),
-            frame(2, 2_000_000, T, &[0x02, 0x3E, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55]),
-            frame(3, 2_000_300, E, &[0x02, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            frame(
+                2,
+                2_000_000,
+                T,
+                &[0x02, 0x3E, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55],
+            ),
+            frame(
+                3,
+                2_000_300,
+                E,
+                &[0x02, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
         ];
         let analysis = build(frames);
         let report = analyze(&analysis, None, &AnalysisConfig::default());
@@ -1045,8 +1407,18 @@ mod tests {
             frame(1, 0, T, &[0x02, 0x10, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55]),
             frame(2, 300, E, &[0x06, 0x50, 0x03, 0x03, 0xE8, 0x00, 0x64, 0x00]),
             // RDBI at t=1000, response at t=3_000_000 -> 2 s > P2 1000 ms
-            frame(3, 1_000_000, T, &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]),
-            frame(4, 3_000_000, E, &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04]),
+            frame(
+                3,
+                1_000_000,
+                T,
+                &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55],
+            ),
+            frame(
+                4,
+                3_000_000,
+                E,
+                &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04],
+            ),
         ];
         let analysis = build(frames);
         let report = analyze(&analysis, None, &AnalysisConfig::default());
@@ -1070,10 +1442,18 @@ mod tests {
         let analysis = build(frames);
         let report = analyze(&analysis, None, &AnalysisConfig::default());
         assert_eq!(report.security_access.len(), 2);
-        let l5 = report.security_access.iter().find(|f| f.level == 5).unwrap();
+        let l5 = report
+            .security_access
+            .iter()
+            .find(|f| f.level == 5)
+            .unwrap();
         assert!(!l5.accepted);
         assert!(l5.outcome.contains("rejected"));
-        let l3 = report.security_access.iter().find(|f| f.level == 3).unwrap();
+        let l3 = report
+            .security_access
+            .iter()
+            .find(|f| f.level == 3)
+            .unwrap();
         assert!(l3.accepted);
         assert_eq!(l3.seed.as_deref(), Some("61 2E 53 6F"));
         assert_eq!(l3.key_length, Some(4));

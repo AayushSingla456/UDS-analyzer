@@ -41,15 +41,44 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
 pub fn overview(ui: &mut egui::Ui, report: &AnalysisReport) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         let s = &report.summary;
+        if s.frames > 0 && s.uds_messages == 0 {
+            ui.add_space(6.0);
+            let message = if s.j1939_frames > 0 {
+                format!(
+                    "No UDS diagnostics detected. Parsed {} frames from {} CAN IDs; J1939 / 29-bit CAN \
+                     traffic accounts for {} frames across {} PGNs. Open the CAN Traffic tab for per-ID \
+                     timing, payload changes, decoded signals and PGN details.",
+                    s.frames, s.distinct_can_ids, s.j1939_frames, s.j1939_pgns
+                )
+            } else {
+                format!(
+                    "No UDS diagnostics detected. Parsed {} frames from {} CAN IDs. Open the CAN Traffic \
+                     tab for per-ID timing, payload changes and raw CAN details.",
+                    s.frames, s.distinct_can_ids
+                )
+            };
+            ui.colored_label(egui::Color32::LIGHT_YELLOW, message);
+        }
         section_title(ui, "Trace");
-        egui::Grid::new("overview_grid").num_columns(4).spacing([24.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new("overview_grid").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
             kv(ui, "Format", s.format.clone());
             kv(ui, "Duration", format_duration_us(s.duration_us));
             ui.end_row();
             kv(ui, "Frames", s.frames.to_string());
+            kv(ui, "CAN IDs", s.distinct_can_ids.to_string());
+            ui.end_row();
+            kv(ui, "Diagnostic frames", s.diagnostic_frames.to_string());
+            kv(
+                ui,
+                "Other CAN frames (retained, not UDS decoded)",
+                s.other_can_frames.to_string(),
+            );
+            ui.end_row();
             kv(ui, "UDS messages", s.uds_messages.to_string());
             kv(ui, "Exchanges", s.exchanges.to_string());
+            ui.end_row();
             kv(ui, "ISO-TP issues", s.iso_tp_issues.to_string());
+            kv(ui, "CAN ID detection", s.diagnostic_method.clone());
             ui.end_row();
             kv(
                 ui,
@@ -62,7 +91,69 @@ pub fn overview(ui: &mut egui::Ui, report: &AnalysisReport) {
                 s.server_id.map(|id| format!("0x{id:08X}")).unwrap_or_else(|| "?".into()),
             );
             ui.end_row();
+            kv(
+                ui,
+                "J1939 / 29-bit CAN",
+                format!("{} frames across {} PGNs", s.j1939_frames, s.j1939_pgns),
+            );
+            kv(
+                ui,
+                "J1939 DM1/DM2 faults",
+                report.j1939_dtcs.len().to_string(),
+            );
+            ui.end_row();
         });
+
+        section_title(ui, "CAN IDs in trace (top 32 by frame count)");
+        if report.can_traffic.is_empty() {
+            ui.label("(no frames parsed)");
+        } else {
+            egui::Grid::new("can_id_grid")
+                .num_columns(6)
+                .spacing([18.0, 2.0])
+                .show(ui, |ui| {
+                    for title in ["CAN ID", "Type / PGN", "Frames", "Avg gap", "Changes", ""] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for c in report.can_traffic.iter().take(32) {
+                        ui.monospace(&c.id_hex);
+                        ui.label(crate::can_view::kind_label(c));
+                        ui.monospace(format!("{:>9}", commas(c.frames as u64)));
+                        ui.monospace(
+                            c.avg_gap_us.map(format_duration_us).unwrap_or_else(|| "-".into()),
+                        );
+                        ui.monospace(c.payload_changes.to_string());
+                        if c.frozen_payload {
+                            ui.colored_label(egui::Color32::LIGHT_YELLOW, "frozen");
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+
+        if !report.j1939_dtcs.is_empty() {
+            section_title(ui, "J1939 DM1/DM2 fault codes");
+            for d in report.j1939_dtcs.iter().take(12) {
+                ui.monospace(format!(
+                    "{}  SPN {} FMI {} OC {}{}  SA 0x{:02X}  x{}  {}",
+                    if d.pgn == 0xFECA { "DM1" } else { "DM2" },
+                    d.spn,
+                    d.fmi,
+                    d.oc,
+                    if d.cm { " (confirmed)" } else { "" },
+                    d.source_address,
+                    d.occurrences,
+                    d.lamps,
+                ));
+            }
+            if report.j1939_dtcs.len() > 12 {
+                ui.label(format!(
+                    "… {} more (see DIDs & DTCs)",
+                    report.j1939_dtcs.len() - 12
+                ));
+            }
+        }
 
         ui.columns(2, |cols| {
             section_title(&mut cols[0], "Requests");
@@ -167,7 +258,17 @@ fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
         .column(Column::exact(90.0))
         .column(Column::remainder())
         .header(20.0, |mut header| {
-            for title in ["#", "Address", "Size", "Blocks", "Bytes", "Duration", "Throughput", "Max blk", "Status"] {
+            for title in [
+                "#",
+                "Address",
+                "Size",
+                "Blocks",
+                "Bytes",
+                "Duration",
+                "Throughput",
+                "Max blk",
+                "Status",
+            ] {
                 header.col(|ui| {
                     ui.strong(title);
                 });
@@ -184,7 +285,9 @@ fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
                 });
                 row.col(|ui| {
                     ui.monospace(
-                        d.size.map(|v| format!("0x{v:X}")).unwrap_or_else(|| "?".into()),
+                        d.size
+                            .map(|v| format!("0x{v:X}"))
+                            .unwrap_or_else(|| "?".into()),
                     );
                 });
                 row.col(|ui| {
@@ -195,7 +298,9 @@ fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
                 });
                 row.col(|ui| {
                     ui.monospace(
-                        d.duration_us.map(format_duration_us).unwrap_or_else(|| "-".into()),
+                        d.duration_us
+                            .map(format_duration_us)
+                            .unwrap_or_else(|| "-".into()),
                     );
                 });
                 row.col(|ui| {
@@ -207,7 +312,9 @@ fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
                 });
                 row.col(|ui| {
                     ui.monospace(
-                        d.max_block_length.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                        d.max_block_length
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".into()),
                     );
                 });
                 row.col(|ui| {
@@ -238,6 +345,17 @@ fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
 pub fn messages(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
     if app.analysis.is_none() {
         ui.label("no trace loaded");
+        return;
+    }
+    if report.summary.uds_messages == 0 {
+        ui.colored_label(
+            egui::Color32::LIGHT_YELLOW,
+            format!(
+                "No UDS messages were decoded in this trace ({} CAN frames parsed). \
+                 If this is a CAN/J1939-only capture, open the CAN Traffic tab for per-ID analysis.",
+                report.summary.frames
+            ),
+        );
         return;
     }
 
@@ -309,23 +427,21 @@ pub fn messages(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                         ui.monospace(display::one_line_short(req, 12));
                     }
                 });
-                row.col(|ui| {
-                    match &ex.response {
-                        Some(resp) => {
-                            let negative = resp.kind == MessageKind::NegativeResponse;
-                            let text = display::one_line_short(resp, 12);
-                            if negative {
-                                ui.colored_label(egui::Color32::LIGHT_RED, text);
-                            } else {
-                                ui.monospace(text);
-                            }
+                row.col(|ui| match &ex.response {
+                    Some(resp) => {
+                        let negative = resp.kind == MessageKind::NegativeResponse;
+                        let text = display::one_line_short(resp, 12);
+                        if negative {
+                            ui.colored_label(egui::Color32::LIGHT_RED, text);
+                        } else {
+                            ui.monospace(text);
                         }
-                        None => {
-                            if ex.expects_response {
-                                ui.colored_label(egui::Color32::LIGHT_RED, "NO RESPONSE");
-                            } else {
-                                ui.label("—");
-                            }
+                    }
+                    None => {
+                        if ex.expects_response {
+                            ui.colored_label(egui::Color32::LIGHT_RED, "NO RESPONSE");
+                        } else {
+                            ui.label("—");
                         }
                     }
                 });
@@ -354,7 +470,7 @@ pub fn messages(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
         });
 }
 
-fn exchange_detail(ui: &mut egui::Ui, ex: &trace_core::Exchange) {
+pub(crate) fn exchange_detail(ui: &mut egui::Ui, ex: &trace_core::Exchange) {
     if let Some(req) = &ex.request {
         message_block(ui, "Request", req, egui::Color32::from_rgb(140, 200, 255));
     }
@@ -393,20 +509,30 @@ fn message_block(ui: &mut egui::Ui, title: &str, m: &trace_core::UdsMessage, col
         ui.monospace(format!("{}", display::one_line(m)));
         ui.monospace(format!(
             "payload: {}",
-            m.tp.payload.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+            m.tp.payload
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
         ui.horizontal(|ui| {
             ui.weak(format!(
                 "{} frame(s){}{}",
                 m.tp.frames.len(),
-                if m.tp.single_frame { " (single frame)" } else { " (segmented)" },
+                if m.tp.single_frame {
+                    " (single frame)"
+                } else {
+                    " (segmented)"
+                },
                 if m.tp.complete { "" } else { " [INCOMPLETE]" },
             ));
         });
         for (i, f) in m.tp.frames.iter().enumerate() {
             let data: Vec<String> = f.data.iter().map(|b| format!("{b:02X}")).collect();
             ui.monospace(format!(
-                "  [{}] {}  {:08X}  {}",
+                "  [frame {} / line {:?} / part {}] {}  {:08X}  {}",
+                f.seq,
+                f.source_line,
                 i,
                 format_timestamp_us(f.timestamp_us),
                 f.id,
@@ -430,6 +556,15 @@ fn message_block(ui: &mut egui::Ui, title: &str, m: &trace_core::UdsMessage, col
 
 pub fn sessions(ui: &mut egui::Ui, report: &AnalysisReport) {
     egui::ScrollArea::vertical().show(ui, |ui| {
+        if report.summary.uds_messages == 0 {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                "No UDS diagnostic traffic was detected, so there are no diagnostic sessions, \
+                 security-access flows or firmware downloads to show. See the CAN Traffic tab \
+                 for generic CAN/J1939 analysis.",
+            );
+            return;
+        }
         section_title(ui, "Diagnostic sessions");
         if report.sessions.is_empty() {
             ui.label("(none observed)");
@@ -444,7 +579,9 @@ pub fn sessions(ui: &mut egui::Ui, report: &AnalysisReport) {
                 ev.p2_star_raw.map(|v| v.to_string()).unwrap_or("-".into()),
                 report.timing.p2_star_unit_ms,
                 ev.p2_star_ms.map(|v| v.to_string()).unwrap_or("-".into()),
-                ev.response_delta_us.map(format_duration_us).unwrap_or_else(|| "-".into()),
+                ev.response_delta_us
+                    .map(format_duration_us)
+                    .unwrap_or_else(|| "-".into()),
             ));
         }
 
@@ -459,7 +596,10 @@ pub fn sessions(ui: &mut egui::Ui, report: &AnalysisReport) {
                 egui::Color32::LIGHT_RED
             };
             ui.colored_label(color, format!("level {}", f.level));
-            ui.monospace(format!("  seed request at {}", format_timestamp_us(f.seed_request_us)));
+            ui.monospace(format!(
+                "  seed request at {}",
+                format_timestamp_us(f.seed_request_us)
+            ));
             if let Some(seed) = &f.seed {
                 ui.monospace(format!("  seed: {seed}"));
             }
@@ -483,12 +623,18 @@ pub fn sessions(ui: &mut egui::Ui, report: &AnalysisReport) {
                 "  #{}: {} bytes in {} → {} (DFI {}, size {}, blocks {})",
                 d.index + 1,
                 commas(d.transferred_bytes),
-                d.duration_us.map(format_duration_us).unwrap_or_else(|| "-".into()),
+                d.duration_us
+                    .map(format_duration_us)
+                    .unwrap_or_else(|| "-".into()),
                 d.throughput_bytes_per_s
                     .map(|v| format!("{} B/s", commas(v as u64)))
                     .unwrap_or_else(|| "-".into()),
-                d.data_format_identifier.map(|v| format!("{v:02X}")).unwrap_or_else(|| "-".into()),
-                d.size.map(|v| format!("0x{v:X}")).unwrap_or_else(|| "?".into()),
+                d.data_format_identifier
+                    .map(|v| format!("{v:02X}"))
+                    .unwrap_or_else(|| "-".into()),
+                d.size
+                    .map(|v| format!("0x{v:X}"))
+                    .unwrap_or_else(|| "?".into()),
                 d.block_count,
             ));
         }
@@ -501,7 +647,17 @@ pub fn sessions(ui: &mut egui::Ui, report: &AnalysisReport) {
 
 pub fn dids_dtc(ui: &mut egui::Ui, report: &AnalysisReport) {
     egui::ScrollArea::vertical().show(ui, |ui| {
+        if report.summary.uds_messages == 0 {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                "No UDS diagnostic traffic was detected. J1939 DM1/DM2 fault codes, if present, \
+                 are listed below; see the CAN Traffic tab for per-ID traffic details.",
+            );
+        }
         section_title(ui, "Data identifier reads");
+        if report.did_reads.is_empty() {
+            ui.label("(no UDS DID reads in this trace)");
+        }
         TableBuilder::new(ui)
             .id_salt("did_table")
             .column(Column::exact(70.0))
@@ -559,18 +715,83 @@ pub fn dids_dtc(ui: &mut egui::Ui, report: &AnalysisReport) {
                 });
             });
 
-        section_title(ui, "DTCs");
+        section_title(ui, "UDS DTCs");
         if report.dtcs.is_empty() {
-            ui.label("(no DTC responses in this trace)");
+            ui.label("(no UDS DTC responses in this trace)");
         }
         for d in &report.dtcs {
             ui.monospace(format!(
                 "{}  {}  status {}  {}",
                 d.code,
                 d.raw_hex,
-                d.status.map(|v| format!("{v:02X}")).unwrap_or_else(|| "--".into()),
+                d.status
+                    .map(|v| format!("{v:02X}"))
+                    .unwrap_or_else(|| "--".into()),
                 d.name.as_deref().unwrap_or(""),
             ));
+        }
+
+        section_title(ui, "J1939 DM1/DM2 fault codes");
+        if report.j1939_dtcs.is_empty() {
+            ui.label("(no single-frame J1939 DM1/DM2 fault codes in this trace)");
+        } else {
+            TableBuilder::new(ui)
+                .id_salt("j1939_dtc_table")
+                .striped(true)
+                .column(Column::exact(70.0))
+                .column(Column::exact(70.0))
+                .column(Column::exact(70.0))
+                .column(Column::exact(70.0))
+                .column(Column::exact(80.0))
+                .column(Column::exact(80.0))
+                .column(Column::exact(330.0))
+                .column(Column::remainder())
+                .header(20.0, |mut header| {
+                    for title in [
+                        "Message",
+                        "SPN",
+                        "FMI",
+                        "OC",
+                        "Source",
+                        "Seen",
+                        "Lamps",
+                        "First seen",
+                    ] {
+                        header.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(18.0, report.j1939_dtcs.len(), |mut row| {
+                        let d = &report.j1939_dtcs[row.index()];
+                        row.col(|ui| {
+                            ui.monospace(if d.pgn == 0xFECA { "DM1" } else { "DM2" });
+                        });
+                        row.col(|ui| {
+                            ui.monospace(d.spn.to_string());
+                        });
+                        row.col(|ui| {
+                            ui.monospace(d.fmi.to_string());
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("{}{}", d.oc, if d.cm { " CM" } else { "" }));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("0x{:02X}", d.source_address));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("x{}", d.occurrences));
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(&d.lamps).truncate())
+                                .on_hover_text(&d.lamps);
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format_timestamp_us(d.first_us));
+                        });
+                    });
+                });
         }
     });
 }
@@ -598,16 +819,20 @@ pub fn anomalies(ui: &mut egui::Ui, report: &AnalysisReport) {
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.strong(format!(
-                "{} anomalies",
-                report.anomalies.len()
-            ));
+            ui.strong(format!("{} anomalies", report.anomalies.len()));
             ui.separator();
             ui.colored_label(egui::Color32::LIGHT_RED, format!("{errors} errors"));
             ui.colored_label(egui::Color32::LIGHT_YELLOW, format!("{warnings} warnings"));
             ui.colored_label(egui::Color32::GRAY, format!("{infos} info"));
         });
         ui.separator();
+        if report.summary.uds_messages == 0 {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                "No UDS diagnostic traffic; the anomalies below are generic CAN traffic checks \
+                 (frozen payloads, long gaps, frame-counter gaps).",
+            );
+        }
         if report.anomalies.is_empty() {
             ui.label("No anomalies detected.");
             return;

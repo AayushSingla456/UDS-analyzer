@@ -120,7 +120,10 @@ impl TraceDb {
             .map(|(k, v)| (norm_hex(&k, 4), v))
             .collect();
         let dtcs = std::mem::take(&mut self.dtcs);
-        self.dtcs = dtcs.into_iter().map(|(k, v)| (k.trim().to_uppercase(), v)).collect();
+        self.dtcs = dtcs
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_uppercase(), v))
+            .collect();
         let levels = std::mem::take(&mut self.security_levels);
         self.security_levels = levels
             .into_iter()
@@ -184,7 +187,10 @@ mod tests {
             db.dtc("P0562").and_then(|d| d.name.as_deref()),
             Some("System voltage low")
         );
-        assert_eq!(db.dtc("p0562").and_then(|d| d.name.as_deref()), Some("System voltage low"));
+        assert_eq!(
+            db.dtc("p0562").and_then(|d| d.name.as_deref()),
+            Some("System voltage low")
+        );
     }
 
     #[test]

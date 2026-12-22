@@ -1,8 +1,10 @@
 //! UDS (ISO 14229) application layer: message classification, service
 //! decoding and request/response pairing.
 
+pub mod addressing;
 pub mod decode;
 pub mod display;
+pub mod history;
 pub mod tables;
 
 use crate::isotp::IsoTpMessage;
@@ -67,7 +69,11 @@ pub fn classify(tp_messages: &[IsoTpMessage]) -> Vec<UdsMessage> {
                 tp.payload.get(2).copied(),
             )
         } else if (0x40..=0x7E).contains(&sid) || (0xC0..=0xCF).contains(&sid) {
-            (MessageKind::PositiveResponse, Some(sid.wrapping_sub(0x40)), None)
+            (
+                MessageKind::PositiveResponse,
+                Some(sid.wrapping_sub(0x40)),
+                None,
+            )
         } else {
             (MessageKind::Request, Some(sid), None)
         };
@@ -161,6 +167,15 @@ impl Exchange {
 /// stealing a later response. Unanswered requests keep `response: None`;
 /// unsolicited responses become exchanges without a request.
 pub fn build_exchanges(messages: &[UdsMessage]) -> Vec<Exchange> {
+    build_exchanges_with(messages, &|a, b| addressing::peers(a, b))
+}
+
+/// Like [`build_exchanges`], but with a caller-supplied endpoint-peer check.
+/// This supports proprietary addressing inferred for generic traces.
+pub fn build_exchanges_with(
+    messages: &[UdsMessage],
+    peers: &dyn Fn(u32, u32) -> bool,
+) -> Vec<Exchange> {
     let mut exchanges: Vec<Exchange> = Vec::new();
     // Indices of exchanges still awaiting their final response.
     let mut open: Vec<usize> = Vec::new();
@@ -169,7 +184,9 @@ pub fn build_exchanges(messages: &[UdsMessage]) -> Vec<Exchange> {
         match msg.kind {
             MessageKind::Request => {
                 let expects = match &msg.decoded {
-                    Some(DecodedService::TesterPresent(tp)) => !tp.suppress_response.unwrap_or(false),
+                    Some(DecodedService::TesterPresent(tp)) => {
+                        !tp.suppress_response.unwrap_or(false)
+                    }
                     _ => true,
                 };
                 exchanges.push(Exchange {
@@ -187,7 +204,13 @@ pub fn build_exchanges(messages: &[UdsMessage]) -> Vec<Exchange> {
                 // `find` yields the exchange index itself (not a position in
                 // the open list).
                 let idx = open.iter().copied().find(|&i| {
-                    exchanges[i].request.as_ref().and_then(|r| r.requested_sid) == target_sid
+                    exchanges[i].request.as_ref().is_some_and(|r| {
+                        r.requested_sid == target_sid
+                            && r.tp.start.channel == msg.tp.start.channel
+                            && peers(r.tp.sender_id, msg.tp.sender_id)
+                            && (msg.sid != 0x62
+                                || r.tp.payload.get(1..3) == msg.tp.payload.get(1..3))
+                    })
                 });
                 let is_pending = msg.kind == MessageKind::NegativeResponse && msg.nrc == Some(0x78);
                 match idx {
@@ -202,7 +225,11 @@ pub fn build_exchanges(messages: &[UdsMessage]) -> Vec<Exchange> {
                     None => exchanges.push(Exchange {
                         request: None,
                         expects_response: false,
-                        pending: if is_pending { vec![msg.clone()] } else { Vec::new() },
+                        pending: if is_pending {
+                            vec![msg.clone()]
+                        } else {
+                            Vec::new()
+                        },
                         response: if is_pending { None } else { Some(msg.clone()) },
                     }),
                 }
@@ -230,7 +257,12 @@ mod tests {
     #[test]
     fn rdbi_request_and_response() {
         // 03 22 86 ca ...  -> ReadDataByIdentifier DID 0x86CA
-        let m = &classify(&[sf(T, 1, 0, &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55])])[0];
+        let m = &classify(&[sf(
+            T,
+            1,
+            0,
+            &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55],
+        )])[0];
         assert_eq!(m.kind, MessageKind::Request);
         assert_eq!(m.sid, 0x22);
         match &m.decoded {
@@ -238,7 +270,12 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         // 07 62 86 ca 00 00 00 04 -> positive response, value 00 00 00 04
-        let m = &classify(&[sf(E, 2, 300, &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04])])[0];
+        let m = &classify(&[sf(
+            E,
+            2,
+            300,
+            &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04],
+        )])[0];
         assert_eq!(m.kind, MessageKind::PositiveResponse);
         assert_eq!(m.requested_sid, Some(0x22));
         match &m.decoded {
@@ -253,7 +290,12 @@ mod tests {
     #[test]
     fn negative_response_decoding() {
         // 03 7f 22 31 -> negative for 0x22, NRC 0x31 (requestOutOfRange)
-        let m = &classify(&[sf(E, 1, 0, &[0x03, 0x7F, 0x22, 0x31, 0x00, 0x00, 0x00, 0x00])])[0];
+        let m = &classify(&[sf(
+            E,
+            1,
+            0,
+            &[0x03, 0x7F, 0x22, 0x31, 0x00, 0x00, 0x00, 0x00],
+        )])[0];
         assert_eq!(m.kind, MessageKind::NegativeResponse);
         assert_eq!(m.requested_sid, Some(0x22));
         assert_eq!(m.nrc, Some(0x31));
@@ -264,13 +306,23 @@ mod tests {
     #[test]
     fn session_control_with_timing() {
         // 02 10 03 -> extendedDiagnosticSession
-        let m = &classify(&[sf(T, 1, 0, &[0x02, 0x10, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55])])[0];
+        let m = &classify(&[sf(
+            T,
+            1,
+            0,
+            &[0x02, 0x10, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55],
+        )])[0];
         match &m.decoded {
             Some(DecodedService::SessionControl(d)) => assert_eq!(d.session, Some(0x03)),
             other => panic!("unexpected: {other:?}"),
         }
         // 06 50 03 03 e8 00 64 -> response: P2=1000 ms, P2*=0x64
-        let m = &classify(&[sf(E, 2, 286, &[0x06, 0x50, 0x03, 0x03, 0xE8, 0x00, 0x64, 0x00])])[0];
+        let m = &classify(&[sf(
+            E,
+            2,
+            286,
+            &[0x06, 0x50, 0x03, 0x03, 0xE8, 0x00, 0x64, 0x00],
+        )])[0];
         match &m.decoded {
             Some(DecodedService::SessionControl(d)) => {
                 assert_eq!(d.session, Some(0x03));
@@ -284,7 +336,12 @@ mod tests {
     #[test]
     fn security_access_seed_and_key() {
         // 06 67 05 61 2e 53 6f -> seed response, level 3, seed 61 2E 53 6F
-        let m = &classify(&[sf(E, 1, 0, &[0x06, 0x67, 0x05, 0x61, 0x2E, 0x53, 0x6F, 0x00])])[0];
+        let m = &classify(&[sf(
+            E,
+            1,
+            0,
+            &[0x06, 0x67, 0x05, 0x61, 0x2E, 0x53, 0x6F, 0x00],
+        )])[0];
         match &m.decoded {
             Some(DecodedService::SecurityAccess(d)) => {
                 assert_eq!(d.sub_function, Some(0x05));
@@ -294,10 +351,28 @@ mod tests {
         }
         // key request: 27 06 + 16 key bytes (multi-frame)
         let frames = vec![
-            CanFrame::new(1, 0, T, true, vec![0x10, 0x12, 0x27, 0x06, 0x09, 0x68, 0x23, 0x3F]),
+            CanFrame::new(
+                1,
+                0,
+                T,
+                true,
+                vec![0x10, 0x12, 0x27, 0x06, 0x09, 0x68, 0x23, 0x3F],
+            ),
             CanFrame::new(2, 100, E, true, vec![0x30, 0, 0, 0, 0, 0, 0, 0]),
-            CanFrame::new(3, 200, T, true, vec![0x21, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]),
-            CanFrame::new(4, 300, T, true, vec![0x22, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]),
+            CanFrame::new(
+                3,
+                200,
+                T,
+                true,
+                vec![0x21, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77],
+            ),
+            CanFrame::new(
+                4,
+                300,
+                T,
+                true,
+                vec![0x22, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
+            ),
         ];
         let tp = reassemble(&frames).messages;
         let m = &classify(&tp)[0];
@@ -314,9 +389,21 @@ mod tests {
     fn request_download_decoding() {
         // 10 0b 34 00 44 02 00 00 + CF (00 00 10 00 00) -> address 0x02000000, size 0x00100000
         let frames = vec![
-            CanFrame::new(1, 0, T, true, vec![0x10, 0x0B, 0x34, 0x00, 0x44, 0x02, 0x00, 0x00]),
+            CanFrame::new(
+                1,
+                0,
+                T,
+                true,
+                vec![0x10, 0x0B, 0x34, 0x00, 0x44, 0x02, 0x00, 0x00],
+            ),
             CanFrame::new(2, 100, E, true, vec![0x30, 0, 0, 0, 0, 0, 0, 0]),
-            CanFrame::new(3, 200, T, true, vec![0x21, 0x00, 0x00, 0x10, 0x00, 0x00, 0x55, 0x55]),
+            CanFrame::new(
+                3,
+                200,
+                T,
+                true,
+                vec![0x21, 0x00, 0x00, 0x10, 0x00, 0x00, 0x55, 0x55],
+            ),
         ];
         let tp = reassemble(&frames).messages;
         let m = &classify(&tp)[0];
@@ -335,7 +422,12 @@ mod tests {
     fn download_response_max_block_with_nibble_quirk() {
         // 04 74 20 05 da -> LFI 0x20 (high nibble 2) -> max block 0x05DA = 1498
         // (matches the real trace: every TransferData block is exactly 1498 bytes)
-        let m = &classify(&[sf(E, 1, 0, &[0x04, 0x74, 0x20, 0x05, 0xDA, 0x00, 0x00, 0x00])])[0];
+        let m = &classify(&[sf(
+            E,
+            1,
+            0,
+            &[0x04, 0x74, 0x20, 0x05, 0xDA, 0x00, 0x00, 0x00],
+        )])[0];
         match &m.decoded {
             Some(DecodedService::RequestDownload(d)) => {
                 assert_eq!(d.length_format_identifier, Some(0x20));
@@ -348,7 +440,12 @@ mod tests {
     #[test]
     fn routine_control_decoding() {
         // 04 31 01 ff 00 -> startRoutine 0xFF00
-        let m = &classify(&[sf(T, 1, 0, &[0x04, 0x31, 0x01, 0xFF, 0x00, 0x55, 0x55, 0x55])])[0];
+        let m = &classify(&[sf(
+            T,
+            1,
+            0,
+            &[0x04, 0x31, 0x01, 0xFF, 0x00, 0x55, 0x55, 0x55],
+        )])[0];
         match &m.decoded {
             Some(DecodedService::RoutineControl(d)) => {
                 assert_eq!(d.sub_function, Some(0x01));
@@ -363,8 +460,18 @@ mod tests {
         // request 0x22, then 0x78 pending, then final 0x62
         let msgs = classify(&[
             sf(T, 1, 0, &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]),
-            sf(E, 2, 1000, &[0x03, 0x7F, 0x22, 0x78, 0x00, 0x00, 0x00, 0x00]),
-            sf(E, 3, 5000, &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04]),
+            sf(
+                E,
+                2,
+                1000,
+                &[0x03, 0x7F, 0x22, 0x78, 0x00, 0x00, 0x00, 0x00],
+            ),
+            sf(
+                E,
+                3,
+                5000,
+                &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04],
+            ),
         ]);
         let ex = build_exchanges(&msgs);
         assert_eq!(ex.len(), 1);
@@ -380,8 +487,18 @@ mod tests {
         // The 0x19 02 FF anomaly from the real sample trace
         let msgs = classify(&[
             sf(T, 1, 0, &[0x03, 0x19, 0x02, 0xFF, 0x55, 0x55, 0x55, 0x55]),
-            sf(T, 2, 2_000_000, &[0x02, 0x3E, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55]),
-            sf(E, 3, 2_000_300, &[0x02, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            sf(
+                T,
+                2,
+                2_000_000,
+                &[0x02, 0x3E, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55],
+            ),
+            sf(
+                E,
+                3,
+                2_000_300,
+                &[0x02, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
         ]);
         let ex = build_exchanges(&msgs);
         // 0x19 unanswered; 0x3E answered (they must not cross-pair)
@@ -395,8 +512,18 @@ mod tests {
         let msgs = classify(&[
             // sub-function 0x81: bit 0 set = suppressPosRspMsgIndicationBit
             sf(T, 1, 0, &[0x02, 0x3E, 0x81, 0x55, 0x55, 0x55, 0x55, 0x55]),
-            sf(T, 2, 1000, &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]),
-            sf(E, 3, 1300, &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04]),
+            sf(
+                T,
+                2,
+                1000,
+                &[0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55],
+            ),
+            sf(
+                E,
+                3,
+                1300,
+                &[0x07, 0x62, 0x86, 0xCA, 0x00, 0x00, 0x00, 0x04],
+            ),
         ]);
         let ex = build_exchanges(&msgs);
         assert_eq!(ex.len(), 2);

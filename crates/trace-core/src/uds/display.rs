@@ -6,8 +6,7 @@ use super::{MessageKind, UdsMessage};
 
 /// UDS payload as space-separated upper-case hex.
 pub fn payload_hex(m: &UdsMessage) -> String {
-    m.tp
-        .payload
+    m.tp.payload
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
@@ -30,7 +29,10 @@ pub fn one_line_short(m: &UdsMessage, max_payload: usize) -> String {
     let payload = if p.len() <= max_payload {
         payload_hex(m)
     } else {
-        let head: Vec<String> = p[..max_payload].iter().map(|b| format!("{b:02X}")).collect();
+        let head: Vec<String> = p[..max_payload]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
         format!("{} … ({} B)", head.join(" "), p.len())
     };
     with_payload(m, &payload)
@@ -60,10 +62,7 @@ fn detail_of(m: &UdsMessage) -> String {
         (_, Some(DecodedService::SessionControl(d))) => {
             if m.kind == MessageKind::Request {
                 match d.session {
-                    Some(s) => format!(
-                        "session {s:02X} ({})",
-                        tables::session_name(s)
-                    ),
+                    Some(s) => format!("session {s:02X} ({})", tables::session_name(s)),
                     None => "session ?".into(),
                 }
             } else {
@@ -80,10 +79,7 @@ fn detail_of(m: &UdsMessage) -> String {
         },
         (_, Some(DecodedService::ReadDtcInformation(d))) => {
             let sub = d.sub_function.unwrap_or(0);
-            let mut s = format!(
-                "sub {sub:02X} {}",
-                tables::read_dtc_sub_name(sub)
-            );
+            let mut s = format!("sub {sub:02X} {}", tables::read_dtc_sub_name(sub));
             if let Some(mask) = d.status_mask {
                 s.push_str(&format!(", mask {mask:02X}"));
             }
@@ -121,7 +117,10 @@ fn detail_of(m: &UdsMessage) -> String {
         (_, Some(DecodedService::WriteDataByIdentifier(d))) => match d.did {
             Some(did) => format!(
                 "DID 0x{did:04X} data = {}",
-                d.data.as_ref().map(|v| crate::analysis::hex_bytes(v)).unwrap_or_default()
+                d.data
+                    .as_ref()
+                    .map(|v| crate::analysis::hex_bytes(v))
+                    .unwrap_or_default()
             ),
             None => "WDBI".into(),
         },
@@ -131,7 +130,11 @@ fn detail_of(m: &UdsMessage) -> String {
             if let Some(seed) = &d.seed {
                 format!("{base}, seed = {}", crate::analysis::hex_bytes(seed))
             } else if let Some(key) = &d.key {
-                format!("{base}, key = {} ({} bytes)", crate::analysis::hex_bytes(key), key.len())
+                format!(
+                    "{base}, key = {} ({} bytes)",
+                    crate::analysis::hex_bytes(key),
+                    key.len()
+                )
             } else if m.kind == MessageKind::PositiveResponse && sub % 2 == 0 {
                 format!("{base}, key accepted")
             } else {
@@ -143,7 +146,9 @@ fn detail_of(m: &UdsMessage) -> String {
             let mut s = format!(
                 "{} {}",
                 tables::routine_sub_name(sub),
-                d.routine_id.map(|r| format!("0x{r:04X}")).unwrap_or_else(|| "?".into())
+                d.routine_id
+                    .map(|r| format!("0x{r:04X}"))
+                    .unwrap_or_else(|| "?".into())
             );
             if let Some(st) = &d.status_record {
                 s.push_str(&format!(", status = {}", crate::analysis::hex_bytes(st)));
@@ -154,19 +159,28 @@ fn detail_of(m: &UdsMessage) -> String {
             if m.kind == MessageKind::Request {
                 format!(
                     "addr {} size {}, dfi {}",
-                    d.address.map(|a| format!("0x{a:08X}")).unwrap_or_else(|| "?".into()),
-                    d.size.map(|s| format!("0x{s:X}")).unwrap_or_else(|| "?".into()),
+                    d.address
+                        .map(|a| format!("0x{a:08X}"))
+                        .unwrap_or_else(|| "?".into()),
+                    d.size
+                        .map(|s| format!("0x{s:X}"))
+                        .unwrap_or_else(|| "?".into()),
                     opt(d.data_format_identifier)
                 )
             } else {
-                format!("maxNumberOfBlockLength = {}", opt(d.max_number_of_block_length))
+                format!(
+                    "maxNumberOfBlockLength = {}",
+                    opt(d.max_number_of_block_length)
+                )
             }
         }
         (_, Some(DecodedService::TransferData(d))) => {
             if m.kind == MessageKind::Request {
                 format!(
                     "block {}, {} data bytes",
-                    d.block_sequence_counter.map(|c| format!("0x{c:02X}")).unwrap_or_else(|| "?".into()),
+                    d.block_sequence_counter
+                        .map(|c| format!("0x{c:02X}"))
+                        .unwrap_or_else(|| "?".into()),
                     d.data.as_ref().map(|v| v.len()).unwrap_or(0)
                 )
             } else {

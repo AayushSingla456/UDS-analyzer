@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod can_view;
+mod did_view;
 mod views;
 
 use std::path::PathBuf;
@@ -14,6 +16,8 @@ enum Tab {
     Messages,
     Sessions,
     DidsDtc,
+    DidHistory,
+    CanTraffic,
     Anomalies,
 }
 
@@ -35,6 +39,10 @@ struct App {
     // message list state
     filter: String,
     errors_only: bool,
+    did_filter: String,
+    did_response_order: bool,
+    can_filter: String,
+    can_selected: Option<(bool, u32)>,
     selected: Option<usize>,
     filter_cache: Option<(String, bool, Vec<usize>)>,
     // analysis config
@@ -55,6 +63,10 @@ impl Default for App {
             tab: Tab::Overview,
             filter: String::new(),
             errors_only: false,
+            did_filter: String::new(),
+            did_response_order: false,
+            can_filter: String::new(),
+            can_selected: None,
             selected: None,
             filter_cache: None,
             p2_star_unit: None,
@@ -70,6 +82,7 @@ impl App {
         self.loading = true;
         self.error = None;
         self.selected = None;
+        self.can_selected = None;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = match trace_core::analyze_file(&path) {
@@ -97,6 +110,7 @@ impl App {
             &config,
         ));
         self.selected = None;
+        self.can_selected = None;
         self.filter_cache = None;
     }
 
@@ -182,7 +196,10 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 if ui.button("Open Trace…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Trace files", &["txt", "log", "asc", "blf", "trc", "mfd"])
+                        .add_filter(
+                            "Trace files (txt, log, asc, csv)",
+                            &["txt", "log", "asc", "csv"],
+                        )
                         .add_filter("All files", &["*"])
                         .pick_file()
                     {
@@ -197,9 +214,7 @@ impl eframe::App for App {
                     {
                         match std::fs::read_to_string(&path)
                             .map_err(|e| format!("cannot read: {e}"))
-                            .and_then(|s| {
-                                TraceDb::from_json_str(&s).map_err(|e| e.to_string())
-                            })
+                            .and_then(|s| TraceDb::from_json_str(&s).map_err(|e| e.to_string()))
                         {
                             Ok(db) => {
                                 self.db = Some(db);
@@ -230,14 +245,27 @@ impl eframe::App for App {
                     ui.add(egui::Spinner::new());
                     ui.label("loading trace…");
                 } else if let Some(path) = &self.trace_path {
-                    ui.label(path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                    ui.label(
+                        path.file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default(),
+                    );
                     if let Some(report) = &self.report {
-                        ui.label(format!(
-                            "  ·  {} frames · {} exchanges · {}",
-                            report.summary.frames,
-                            report.summary.exchanges,
-                            trace_core::format_duration_us(report.summary.duration_us)
-                        ));
+                        if report.summary.exchanges > 0 {
+                            ui.label(format!(
+                                "  ·  {} frames · {} exchanges · {}",
+                                report.summary.frames,
+                                report.summary.exchanges,
+                                trace_core::format_duration_us(report.summary.duration_us)
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "  ·  {} frames · {} CAN IDs · {}",
+                                report.summary.frames,
+                                report.summary.distinct_can_ids,
+                                trace_core::format_duration_us(report.summary.duration_us)
+                            ));
+                        }
                         if let Some(name) = self.db.as_ref().and_then(|d| d.module_name.as_ref()) {
                             ui.label(format!("  ·  module {name}"));
                         }
@@ -252,15 +280,18 @@ impl eframe::App for App {
         });
 
         // ---- empty state ---------------------------------------------------
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.take() else {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(80.0);
                         ui.heading("UDS Trace Analyzer");
                         ui.add_space(12.0);
-                        ui.label("Open a diagnostic trace file to begin.");
-                        ui.label("Supports the diagnostic-tool text format (29-bit CAN + ISO-TP + UDS).");
+                        ui.label("Open a CAN/UDS diagnostic trace file to begin.");
+                        ui.label(
+                            "Supports Accelera/tool text, Vector ASC, candump, CSV/TSV and generic text traces. \
+                             UDS/ISO-TP and generic CAN/J1939 traffic are analyzed.",
+                        );
                     });
                 });
             });
@@ -274,6 +305,8 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Messages, "Messages");
                 ui.selectable_value(&mut self.tab, Tab::Sessions, "Sessions & Flows");
                 ui.selectable_value(&mut self.tab, Tab::DidsDtc, "DIDs & DTCs");
+                ui.selectable_value(&mut self.tab, Tab::DidHistory, "DID Timeline");
+                ui.selectable_value(&mut self.tab, Tab::CanTraffic, "CAN Traffic");
                 ui.selectable_value(&mut self.tab, Tab::Anomalies, "Anomalies");
             });
         });
@@ -283,18 +316,18 @@ impl eframe::App for App {
             Tab::Messages => views::messages(self, ui, &report),
             Tab::Sessions => views::sessions(ui, &report),
             Tab::DidsDtc => views::dids_dtc(ui, &report),
+            Tab::DidHistory => did_view::show(self, ui, &report),
+            Tab::CanTraffic => can_view::show(self, ui, &report),
             Tab::Anomalies => views::anomalies(ui, &report),
         });
+        self.report = Some(report);
     }
 }
 
 fn main() -> eframe::Result {
     // Optional: uds-analyzer [trace-file] [db-file.json]
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let initial_trace = args
-        .first()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
+    let initial_trace = args.first().map(PathBuf::from).filter(|p| p.is_file());
     let initial_db = args.get(1).map(PathBuf::from).filter(|p| p.is_file());
 
     let options = eframe::NativeOptions {

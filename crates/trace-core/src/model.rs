@@ -3,6 +3,8 @@
 /// A single CAN frame as recorded in the trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanFrame {
+    /// Physical line in a text capture, distinct from its recorded frame counter.
+    pub source_line: Option<usize>,
     /// 1-based sequence number from the trace file (used to detect dropped lines).
     pub seq: u64,
     /// Timestamp in microseconds (monotonic; day wraps compensated by the parser).
@@ -20,6 +22,7 @@ pub struct CanFrame {
 impl CanFrame {
     pub fn new(seq: u64, timestamp_us: u64, id: u32, extended: bool, data: Vec<u8>) -> Self {
         Self {
+            source_line: None,
             seq,
             timestamp_us,
             id,
@@ -92,7 +95,10 @@ mod tests {
     fn timestamp_formatting() {
         assert_eq!(format_timestamp_us(0), "00:00:00.000000");
         assert_eq!(format_timestamp_us(1_400_688_369), "00:23:20.688369");
-        assert_eq!(format_timestamp_us(3_600_000_000 + 61_000_000), "01:01:01.000000");
+        assert_eq!(
+            format_timestamp_us(3_600_000_000 + 61_000_000),
+            "01:01:01.000000"
+        );
     }
 
     #[test]

@@ -1,5 +1,34 @@
 # UDS Trace Analyzer
 
+## Accelera milestone: mixed-bus traces and DID timeline
+
+- Accelera RP1210 text captures accept short classic-CAN payloads (0–8 bytes).
+- Standard physical UDS IDs (`18DAxxxx`, `7E0`–`7EF`) are decoded as ISO-TP;
+  other CAN frames are retained and counted, but are not interpreted as UDS.
+  Custom diagnostic IDs and functional-addressed request correlation are not yet supported.
+- **DID Timeline** preserves every ReadDataByIdentifier exchange, including repeats,
+  negative responses, pending chains, unanswered requests, and unpaired responses.
+  Filter by DID, name, CAN ID, or result; switch between request order and response
+  arrival order. Select `#` to inspect full UDS bytes and original CAN frames/lines.
+- JSON reports include `did_history`, with timestamps, CAN IDs, source lines,
+  frame counters, complete payloads, response order, and elapsed times.
+- `uds-cli trace.txt --did-history` prints the history; `--json -o report.json`
+  exports it. Unknown DID values in the timeline remain raw. Explicit database
+  types enable decoding; automatic interpretations are labeled tentative.
+- Multi-DID responses remain intact and are labeled as requiring record layouts;
+  their values are not guessed or split by searching for identifier-like bytes.
+- No configured file-size cap. The current implementation still retains frames
+  in memory; bounded-memory disk indexing is a later development phase.
+- The leading export byte is retained as a flag/channel field; its meaning
+  depends on the logger and is not established by these captures alone.
+
+Run the optional second real-trace integration test in PowerShell:
+
+```powershell
+$env:UDS_ROMBOOT_TRACE = 'C:\Users\aayus\Downloads\2450A module Romboot trace.txt'
+cargo test --workspace
+```
+
 Desktop analyzer for UDS (ISO 14229) traces captured from automotive diagnostic
 tools. Point it at a trace and it tells you *everything* that happened:
 sessions, security access, firmware download sessions, response timing,

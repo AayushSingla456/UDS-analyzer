@@ -35,6 +35,7 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
         sum.uds_messages,
         sum.exchanges
     ));
+    s.push_str(&format!("CAN ID setup:   {}\n", sum.diagnostic_method));
     s.push_str(&format!(
         "Endpoints:      client {}  <->  server {}\n",
         sum.client_id
@@ -44,10 +45,68 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
             .map(|id| format!("0x{id:08X}"))
             .unwrap_or_else(|| "?".into()),
     ));
-    s.push_str(&format!(
-        "ISO-TP:         {} issue(s)\n",
-        sum.iso_tp_issues
-    ));
+    s.push_str(&format!("ISO-TP:         {} issue(s)\n", sum.iso_tp_issues));
+    if sum.j1939_frames > 0 {
+        s.push_str(&format!(
+            "J1939 / 29-bit: {} non-diagnostic frame(s) across {} PGN(s)\n",
+            sum.j1939_frames, sum.j1939_pgns
+        ));
+    }
+
+    if sum.uds_messages == 0 && sum.frames > 0 {
+        if sum.j1939_frames > 0 {
+            s.push_str(&format!(
+                "\nNOTE: parsed {} frames across {} CAN IDs; J1939 / 29-bit CAN traffic accounts for {} frames across {} PGNs and no UDS diagnostic traffic was detected.\n",
+                sum.frames, sum.distinct_can_ids, sum.j1939_frames, sum.j1939_pgns
+            ));
+        } else {
+            s.push_str(&format!(
+                "\nNOTE: parsed {} frames across {} CAN IDs, but no UDS diagnostic traffic was detected.\n",
+                sum.frames, sum.distinct_can_ids
+            ));
+        }
+    }
+
+    // ---- CAN traffic summary for traces without decoded UDS traffic ----
+    if sum.uds_messages == 0 && !report.can_traffic.is_empty() {
+        s.push_str("\nCAN traffic (top 32 by frame count):\n");
+        for c in report.can_traffic.iter().take(32) {
+            let kind = if c.is_diagnostic {
+                "UDS".to_string()
+            } else if let Some(p) = c.j1939_pgn {
+                match &c.j1939_pgn_name {
+                    Some(name) => format!("J1939 PGN 0x{p:04X} ({name})"),
+                    None => format!("J1939 PGN 0x{p:04X}"),
+                }
+            } else if c.extended {
+                "29-bit CAN".to_string()
+            } else {
+                "11-bit CAN".to_string()
+            };
+            let flags = if c.frozen_payload {
+                "  [frozen payload]"
+            } else {
+                ""
+            };
+            s.push_str(&format!(
+                "  {}  {:>9} frames  avg {:<10}  {:>5} payload changes  {}{}\n",
+                c.id_hex,
+                c.frames,
+                c.avg_gap_us
+                    .map(format_duration_us)
+                    .unwrap_or_else(|| "-".into()),
+                c.payload_changes,
+                kind,
+                flags
+            ));
+        }
+        if report.can_traffic.len() > 32 {
+            s.push_str(&format!(
+                "  ... {} more CAN IDs (see JSON report)\n",
+                report.can_traffic.len() - 32
+            ));
+        }
+    }
 
     // ---- request breakdown ----
     if !sum.requests_by_service.is_empty() {
@@ -124,13 +183,21 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
                 "  #{}  addr {}  size {}  blocks {}  {} bytes  {}  {}  max block {}{}",
                 d.index + 1,
                 d.address.as_deref().unwrap_or("?"),
-                d.size.map(|v| format!("0x{v:X}")).unwrap_or_else(|| "?".into()),
+                d.size
+                    .map(|v| format!("0x{v:X}"))
+                    .unwrap_or_else(|| "?".into()),
                 d.block_count,
                 commas(d.transferred_bytes),
                 dur,
                 thr,
-                d.max_block_length.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-                if d.exited_cleanly { "" } else { "  [NOT EXITED CLEANLY]" },
+                d.max_block_length
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                if d.exited_cleanly {
+                    ""
+                } else {
+                    "  [NOT EXITED CLEANLY]"
+                },
             ));
             if d.counter_breaks > 0 {
                 s.push_str(&format!("  [{} counter breaks]", d.counter_breaks));
@@ -172,10 +239,7 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
     }
 
     // ---- anomalies ----
-    s.push_str(&format!(
-        "\nAnomalies ({}):\n",
-        report.anomalies.len()
-    ));
+    s.push_str(&format!("\nAnomalies ({}):\n", report.anomalies.len()));
     if report.anomalies.is_empty() {
         s.push_str("  none\n");
     }
@@ -197,10 +261,7 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
 
     // ---- DID reads ----
     if !report.did_reads.is_empty() {
-        s.push_str(&format!(
-            "\nDID reads ({}):\n",
-            report.did_reads.len()
-        ));
+        s.push_str(&format!("\nDID reads ({}):\n", report.did_reads.len()));
         for d in &report.did_reads {
             let name = d.name.as_deref().unwrap_or("");
             let value = if let Some(v) = &d.value_ascii {
@@ -244,8 +305,33 @@ pub fn summary(report: &AnalysisReport, db: Option<&TraceDb>) -> String {
                 "  {}  {}  status {}  {}\n",
                 d.code,
                 d.raw_hex,
-                d.status.map(|v| format!("{v:02X}")).unwrap_or_else(|| "--".into()),
+                d.status
+                    .map(|v| format!("{v:02X}"))
+                    .unwrap_or_else(|| "--".into()),
                 d.name.as_deref().unwrap_or(""),
+            ));
+        }
+    }
+
+    // ---- J1939 DM1/DM2 faults ----
+    if !report.j1939_dtcs.is_empty() {
+        s.push_str(&format!(
+            "\nJ1939 DM1/DM2 fault codes ({}):\n",
+            report.j1939_dtcs.len()
+        ));
+        for d in &report.j1939_dtcs {
+            s.push_str(&format!(
+                "  {}  SPN {} FMI {} OC {}{}  SA 0x{:02X}  x{}  {}  (first {}, last {})\n",
+                if d.pgn == 0xFECA { "DM1" } else { "DM2" },
+                d.spn,
+                d.fmi,
+                d.oc,
+                if d.cm { " CM" } else { "" },
+                d.source_address,
+                d.occurrences,
+                d.lamps,
+                format_timestamp_us(d.first_us),
+                format_timestamp_us(d.last_us),
             ));
         }
     }

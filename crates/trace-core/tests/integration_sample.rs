@@ -15,8 +15,8 @@ fn sample_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("UDS_SAMPLE_TRACE") {
         return Some(PathBuf::from(p));
     }
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../samples/2450K module trace 2.txt");
+    let local =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/2450K module trace 2.txt");
     if local.exists() {
         Some(local)
     } else {
@@ -40,14 +40,22 @@ fn analyze_real_sample_trace() {
     assert_eq!(analysis.parsed.lines_skipped, 0);
 
     let ids: HashMap<u32, usize> =
-        analysis.parsed.frames.iter().fold(HashMap::new(), |mut m, f| {
-            *m.entry(f.id).or_default() += 1;
-            m
-        });
+        analysis
+            .parsed
+            .frames
+            .iter()
+            .fold(HashMap::new(), |mut m, f| {
+                *m.entry(f.id).or_default() += 1;
+                m
+            });
     assert_eq!(ids.len(), 2, "expected exactly two CAN IDs: {ids:?}");
     assert_eq!(ids.get(&0x18DA5BF1), Some(&404_432), "tester frame count");
     assert_eq!(ids.get(&0x18DAF15B), Some(&5_926), "ECU frame count");
-    assert!(analysis.parsed.frames.iter().all(|f| f.extended && f.dlc() == 8));
+    assert!(analysis
+        .parsed
+        .frames
+        .iter()
+        .all(|f| f.extended && f.dlc() == 8));
 
     // ---- ISO-TP ----------------------------------------------------------
     // Every first frame must have been followed by a flow control and every
@@ -105,7 +113,11 @@ fn analyze_real_sample_trace() {
         .iter()
         .filter(|e| e.expects_response && e.response.is_none())
         .collect();
-    assert_eq!(unanswered.len(), 1, "only the 0x19 request may be unanswered");
+    assert_eq!(
+        unanswered.len(),
+        1,
+        "only the 0x19 request may be unanswered"
+    );
     {
         let ex = unanswered[0];
         let req = ex.request.as_ref().unwrap();
@@ -164,7 +176,10 @@ fn analyze_real_sample_trace() {
             _ => {}
         }
     }
-    assert!(current.is_none(), "download session left open at end of trace");
+    assert!(
+        current.is_none(),
+        "download session left open at end of trace"
+    );
     assert_eq!(sessions.len(), 4, "four download sessions");
     for (i, (_, max_block, counters)) in sessions.iter().enumerate() {
         assert_eq!(*max_block, Some(1498), "session {i}: max block length");
@@ -179,22 +194,27 @@ fn analyze_real_sample_trace() {
     }
     let total_blocks: usize = sessions.iter().map(|(_, _, c)| c.len()).sum();
     assert_eq!(total_blocks, 1_882, "total TransferData blocks");
-    let transferred: u64 = sessions.iter().map(|(_, _, c)| c.len() as u64 * 1_498).sum();
+    let transferred: u64 = sessions
+        .iter()
+        .map(|(_, _, c)| c.len() as u64 * 1_498)
+        .sum();
     println!(
         "downloaded ≈ {transferred} bytes across {} download sessions",
         sessions.len()
     );
-    assert!(transferred > 2_000_000, "expected a multi-MB firmware image");
+    assert!(
+        transferred > 2_000_000,
+        "expected a multi-MB firmware image"
+    );
 
     // ---- endpoints -------------------------------------------------------
     assert_eq!(analysis.endpoints.client_id, Some(0x18DA5BF1));
     assert_eq!(analysis.endpoints.server_id, Some(0x18DAF15B));
 
     // ---- analysis report ---------------------------------------------------
-    let db = trace_core::TraceDb::from_json_str(include_str!(
-        "../../../configs/cm2450k.example.json"
-    ))
-    .expect("example config must be valid JSON");
+    let db =
+        trace_core::TraceDb::from_json_str(include_str!("../../../configs/cm2450k.example.json"))
+            .expect("example config must be valid JSON");
     let config = trace_core::AnalysisConfig {
         p2_star_unit_ms: Some(100),
         ..Default::default()
@@ -210,9 +230,17 @@ fn analyze_real_sample_trace() {
 
     // security: level 5 rejected, level 3 accepted
     assert_eq!(report.security_access.len(), 2);
-    let l5 = report.security_access.iter().find(|f| f.level == 5).unwrap();
+    let l5 = report
+        .security_access
+        .iter()
+        .find(|f| f.level == 5)
+        .unwrap();
     assert!(!l5.accepted);
-    let l3 = report.security_access.iter().find(|f| f.level == 3).unwrap();
+    let l3 = report
+        .security_access
+        .iter()
+        .find(|f| f.level == 3)
+        .unwrap();
     assert!(l3.accepted);
     assert_eq!(l3.seed.as_deref(), Some("61 2E 53 6F"));
 
@@ -250,11 +278,7 @@ fn analyze_real_sample_trace() {
     // DID report: part number + software status via the example DB
     let part = report.did_reads.iter().find(|d| d.did == 0x22A7).unwrap();
     assert_eq!(part.name.as_deref(), Some("Part number"));
-    assert!(part
-        .value_ascii
-        .as_deref()
-        .unwrap()
-        .starts_with("CM2450K"));
+    assert!(part.value_ascii.as_deref().unwrap().starts_with("CM2450K"));
     let status = report.did_reads.iter().find(|d| d.did == 0x86CA).unwrap();
     assert_eq!(status.value_u64, Some(4));
     // the ~150 unsupported DIDs must show up as negatives

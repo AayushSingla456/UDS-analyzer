@@ -33,8 +33,8 @@ impl TpFrameType {
 
 /// Flow status carried by a flow-control frame.
 ///
-/// Note: the flow status bits are decoded from bits 3..2 of the PCI byte
-/// (`0x30` = ContinueToSend, `0x34` = Wait, `0x38` = Overflow), per the
+/// Flow status is the low nibble of the PCI byte
+/// (`0x30` = ContinueToSend, `0x31` = Wait, `0x32` = Overflow), per the
 /// ISO 15765-2 frame layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowStatus {
@@ -177,11 +177,16 @@ fn finalize(mut st: TxState, unresolved: bool) -> IsoTpMessage {
 
 /// Reassembles ISO-TP segments from a stream of CAN frames.
 pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
+    reassemble_iter(frames.iter())
+}
+
+pub fn reassemble_iter<'a>(frames: impl IntoIterator<Item = &'a CanFrame>) -> Reassembled {
     let mut out = Reassembled::default();
-    let mut tx: HashMap<u32, TxState> = HashMap::new();
+    let mut tx: HashMap<(Option<u8>, u32), TxState> = HashMap::new();
     let mut order: u64 = 0;
 
     for frame in frames {
+        let key = (frame.channel, frame.id);
         let Some(&b0) = frame.data.first() else {
             out.issues.push(IsoTpIssue {
                 kind: IsoTpIssueKind::MalformedFrame,
@@ -205,7 +210,9 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                     issues.push(IsoTpIssue {
                         kind: IsoTpIssueKind::InvalidSingleFrameLength,
                         frame_seq: frame.seq,
-                        detail: format!("declared {declared} payload bytes but only {avail} available"),
+                        detail: format!(
+                            "declared {declared} payload bytes but only {avail} available"
+                        ),
                     });
                 }
                 let complete = payload.len() == declared;
@@ -234,7 +241,7 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                 let declared = (((b0 & 0x0F) as usize) << 8) | frame.data[1] as usize;
 
                 // Supersede any incomplete message from this sender.
-                if let Some(old) = tx.remove(&frame.id) {
+                if let Some(old) = tx.remove(&key) {
                     let mut msg = finalize(old, true);
                     msg.issues.push(IsoTpIssue {
                         kind: IsoTpIssueKind::SupersededByNewFrame,
@@ -259,13 +266,13 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                     // whole message fit into the first frame (declared <= 6)
                     out.messages.push(finalize(st, false));
                 } else {
-                    tx.insert(frame.id, st);
+                    tx.insert(key, st);
                 }
             }
 
             TpFrameType::Consecutive => {
                 let seq = (b0 & 0x0F) as u8;
-                match tx.get_mut(&frame.id) {
+                match tx.get_mut(&key) {
                     None => out.issues.push(IsoTpIssue {
                         kind: IsoTpIssueKind::OrphanConsecutive,
                         frame_seq: frame.seq,
@@ -279,7 +286,10 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                             st.issues.push(IsoTpIssue {
                                 kind: IsoTpIssueKind::SequenceGap,
                                 frame_seq: frame.seq,
-                                detail: format!("expected sequence {x}, got {seq}", x = st.expected_seq),
+                                detail: format!(
+                                    "expected sequence {x}, got {seq}",
+                                    x = st.expected_seq
+                                ),
                             });
                         }
                         st.frames.push(frame.clone());
@@ -290,7 +300,7 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                         }
                         st.expected_seq = (seq + 1) & 0x0F;
                         if st.payload.len() >= st.declared_len {
-                            let st = tx.remove(&frame.id).unwrap();
+                            let st = tx.remove(&key).unwrap();
                             out.messages.push(finalize(st, false));
                         }
                     }
@@ -298,7 +308,7 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
             }
 
             TpFrameType::FlowControl => {
-                let status = match (b0 >> 2) & 0x03 {
+                let status = match b0 & 0x0F {
                     0 => FlowStatus::ContinueToSend,
                     1 => FlowStatus::Wait,
                     2 => FlowStatus::Overflow,
@@ -320,7 +330,9 @@ pub fn reassemble(frames: &[CanFrame]) -> Reassembled {
                 // Attach to the most recently started open message from a peer.
                 if let Some((_, target)) = tx
                     .iter_mut()
-                    .filter(|(id, _)| **id != frame.id)
+                    .filter(|((channel, id), _)| {
+                        *channel == frame.channel && crate::uds::addressing::peers(*id, frame.id)
+                    })
                     .max_by_key(|(_, st)| st.order)
                 {
                     target.fc_seen = true;
@@ -366,7 +378,10 @@ mod tests {
     }
 
     fn ff(id: u32, seq: u64, declared: usize, first_payload: &[u8]) -> CanFrame {
-        let mut data = vec![0x10 | ((declared >> 8) as u8 & 0x0F), (declared & 0xFF) as u8];
+        let mut data = vec![
+            0x10 | ((declared >> 8) as u8 & 0x0F),
+            (declared & 0xFF) as u8,
+        ];
         data.extend_from_slice(&first_payload[..6.min(first_payload.len())]);
         while data.len() < 8 {
             data.push(0x55);
@@ -384,7 +399,12 @@ mod tests {
     }
 
     fn fc(id: u32, seq: u64) -> CanFrame {
-        frame(id, seq, seq * 1000, &[0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        frame(
+            id,
+            seq,
+            seq * 1000,
+            &[0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        )
     }
 
     #[test]
@@ -539,6 +559,9 @@ mod tests {
         assert_eq!(out.messages[0].sender_id, T);
         assert_eq!(out.messages[1].sender_id, E);
         assert!(out.messages[1].complete);
-        assert_eq!(out.messages[1].payload, vec![0x62, 0x22, 0xA7, 0x43, 0x4D, 0x32, 0x34, 0x35, 0x30, 0x4B, 0x00]);
+        assert_eq!(
+            out.messages[1].payload,
+            vec![0x62, 0x22, 0xA7, 0x43, 0x4D, 0x32, 0x34, 0x35, 0x30, 0x4B, 0x00]
+        );
     }
 }

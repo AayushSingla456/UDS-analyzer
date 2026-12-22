@@ -1,5 +1,6 @@
 //! Trace file format detection and parsing.
 
+pub mod formats;
 pub mod tooltext;
 
 use std::fs::File;
@@ -16,8 +17,10 @@ pub enum ParseError {
     Io(#[from] std::io::Error),
     #[error("line {line}: {msg}")]
     Line { line: usize, msg: String },
-    #[error("unrecognized trace format: no known parser matched the first line")]
+    #[error("unrecognized trace format (supported: Accelera text, Vector ASC, candump, CSV/TSV, generic text)")]
     UnknownFormat,
+    #[error("binary trace file detected (not supported yet; supported: Accelera text, Vector ASC, candump, CSV/TSV, generic text)")]
+    BinaryUnsupported,
 }
 
 /// A parsed trace: frames plus file-level statistics.
@@ -39,23 +42,40 @@ pub trait TraceParser {
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError>;
 }
 
-const PARSERS: &[&dyn TraceParser] = &[&tooltext::ToolTextParser];
+const PARSERS: &[&dyn TraceParser] = &[
+    &tooltext::ToolTextParser,
+    &formats::AscParser,
+    &formats::CandumpParser,
+    &formats::CsvParser,
+    &formats::GenericTextParser,
+];
 
 /// Detects the format of `path` and parses it.
 pub fn parse_file(path: &Path) -> Result<ParsedTrace, ParseError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
-    if first.trim().is_empty() {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            return Err(ParseError::UnknownFormat);
+        }
+        if String::from_utf8(raw.clone()).is_err() {
+            return Err(ParseError::BinaryUnsupported);
+        }
+        let candidate = String::from_utf8(raw.clone()).unwrap_or_default();
+        let candidate = candidate.trim_start_matches('\u{feff}');
+        if candidate.trim().is_empty() {
+            continue;
+        }
+        let first = candidate.to_string();
+        for parser in PARSERS {
+            if parser.can_parse(&first) {
+                return parser.parse(&first, &mut reader);
+            }
+        }
         return Err(ParseError::UnknownFormat);
     }
-    for parser in PARSERS {
-        if parser.can_parse(&first) {
-            return parser.parse(&first, &mut reader);
-        }
-    }
-    Err(ParseError::UnknownFormat)
 }
 
 #[cfg(test)]
@@ -76,7 +96,10 @@ mod tests {
         assert_eq!(result.frames.len(), 2);
         assert_eq!(result.frames[0].id, 0x18DA5BF1);
         assert!(result.frames[0].extended);
-        assert_eq!(result.frames[0].data, vec![0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]);
+        assert_eq!(
+            result.frames[0].data,
+            vec![0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]
+        );
         assert_eq!(result.frames[0].timestamp_us, 1_400_688_369);
         assert_eq!(result.frames[1].id, 0x18DAF15B);
         assert_eq!(result.frames[1].seq, 2);
@@ -87,6 +110,15 @@ mod tests {
         let parser = tooltext::ToolTextParser;
         assert!(!parser.can_parse("1234.567 Rx d=8 len=8 18DA5BF1 03 22 F1 90 00 00 00 00 00"));
         assert!(!parser.can_parse("garbage"));
+    }
+
+    #[test]
+    fn detects_other_common_formats() {
+        assert!(formats::AscParser.can_parse("date Tue Dec 21 10:00:00.000 2026"));
+        assert!(formats::CandumpParser.can_parse("(1.250000) can0 123#1122"));
+        assert!(formats::CsvParser.can_parse("Time (s),CAN ID,Data"));
+        assert!(formats::GenericTextParser
+            .can_parse("1.25 Rx d=8 len=8 18DA5BF1 03 22 F1 90 00 00 00 00"));
     }
 
     #[test]

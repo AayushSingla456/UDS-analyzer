@@ -159,8 +159,7 @@ pub fn decode_request(sid: u8, params: &[u8]) -> Option<DecodedService> {
             mode: params.first().copied(),
         }),
         0x14 => DecodedService::ClearDiagnosticInformation(ClearDtcDecode {
-            group_of_dtc: (params.len() >= 3)
-                .then(|| [params[0], params[1], params[2]]),
+            group_of_dtc: (params.len() >= 3).then(|| [params[0], params[1], params[2]]),
         }),
         0x19 => {
             let sub = params.first().copied();
@@ -305,9 +304,7 @@ pub fn decode_response(sid: u8, params: &[u8]) -> Option<DecodedService> {
                 }
             });
             let max_block = match (lfi, n) {
-                (Some(_), Some(n)) if (1..=4).contains(&n) => {
-                    params.get(1..1 + n).and_then(be_u64)
-                }
+                (Some(_), Some(n)) if (1..=4).contains(&n) => params.get(1..1 + n).and_then(be_u64),
                 _ => None,
             };
             DecodedService::RequestDownload(DownloadDecode {
