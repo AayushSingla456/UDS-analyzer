@@ -25,7 +25,9 @@ pub struct ToolTextParser;
 
 #[derive(Default)]
 struct LineState {
-    layout: Option<(usize, usize)>,
+    /// File-level layout: Some((flag_offset, id_width)) once determined, None initially.
+    /// flag_offset = 1 if flag byte present, 0 if no flag. id_width = 2 or 4.
+    file_layout: Option<(usize, usize)>,
     prev_ts: Option<u64>,
     /// Added to every raw timestamp to compensate for day wraps (86400 s each).
     day_offset: u64,
@@ -158,22 +160,122 @@ impl ToolTextParser {
         }
 
         // --- id / data split ---
-        // Accelera export: flag + four-byte identifier + variable CAN payload.
-        // Keep the legacy full-frame layouts, locking the layout for this file
-        // so short records cannot be mistaken for another identifier width.
-        let (offset, width) = match state.layout {
-            Some(layout) => layout,
-            None if bytes.len() >= 5 && bytes[0] == 1 && bytes[1] <= 0x1F
-                && u16::from_be_bytes([bytes[1], bytes[2]]) > 0x7FF => (1, 4),
-            None => match bytes.len() {
-                13 => (1, 4),
-                12 => (0, 4),
-                11 => (1, 2),
-                10 => (0, 2),
-                5..=9 if bytes[0] == 1 && bytes[1] <= 0x1F => (1, 4),
-                _ => return Err(err("cannot determine CAN layout; expected Accelera flag + 4-byte ID or a full legacy frame".into())),
-            },
+        // Accelera export supports mixed layouts in one file:
+        // - flag(0..=0x1F) + 4-byte 29-bit ID + data (J1939, channel 1)
+        // - flag(0..=0x1F) + 2-byte 11-bit ID + data (UDS on 11-bit, channel 0)
+        // - 4-byte 29-bit ID + data (no flag)
+        // - 2-byte 11-bit ID + data (no flag)
+        // Detect layout PER FRAME rather than locking globally.
+        // Determine layout for this frame
+        let (offset, width, channel) = if bytes.len() >= 3 && bytes[0] <= 0x1F {
+            // Flag byte present (channel in byte 0, 0..=31)
+            let ch = bytes[0];
+            
+            // Determine ID width:
+            // - Channel 0 (UDS) → always 2-byte ID (11-bit)
+            // - Channel 1 (J1939) → 4-byte ID (29-bit) by default, but 2-byte if total bytes < 12
+            // - Other channels: if file_layout is set, use it; otherwise infer from ID value
+            
+            if ch == 0 {
+                // UDS diagnostic channel → always 11-bit ID (2 bytes after flag)
+                if bytes.len() >= 3 {
+                    let id = u16::from_be_bytes([bytes[1], bytes[2]]);
+                    if id > 0x7FF {
+                        return Err(err("invalid CAN record on channel 0: 11-bit ID exceeds 0x7FF".into()));
+                    }
+                    (1, 2, Some(ch))
+                } else {
+                    return Err(err("invalid CAN record on channel 0: need flag + 2-byte ID".into()));
+                }
+            } else if ch == 1 {
+                // Channel 1 can be J1939 (4-byte ID) or UDS (2-byte ID).
+                // Strategy:
+                // - If total bytes == 11 (flag + 2 + 8 data) → 2-byte ID (exact fit for UDS)
+                // - If total bytes >= 12 → 4-byte ID (flag + 4 + up to 8 data)
+                // - If 5-11 bytes and we have 4 bytes for ID:
+                //   Check if the would-be 4-byte ID's upper 16 bits look like a UDS address (0x7E0-0x7EF).
+                //   If so, it's actually a 2-byte ID encoded in 4 bytes.
+                //   Otherwise it's a true 29-bit J1939 ID.
+                if bytes.len() == 11 {
+                    // Exact fit for flag + 2-byte ID + 8 data bytes
+                    (1, 2, Some(ch))
+                } else if bytes.len() >= 12 {
+                    // Fits flag + 4-byte ID + up to 8 data
+                    (1, 4, Some(ch))
+                } else if bytes.len() >= 5 {
+                    // Have flag + 4 bytes ID; check if upper 16 bits are a UDS address range
+                    let id4 = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                    let upper16 = (id4 >> 16) as u16;
+                    if upper16 >= 0x7E0 && upper16 <= 0x7EF {
+                        // Upper 16 bits match UDS functional/physical address → 2-byte ID
+                        (1, 2, Some(ch))
+                    } else {
+                        // True 29-bit J1939 ID
+                        (1, 4, Some(ch))
+                    }
+                } else if bytes.len() >= 3 {
+                    // Only have flag + 2 bytes ID
+                    let id = u16::from_be_bytes([bytes[1], bytes[2]]);
+                    if id > 0x7FF {
+                        return Err(err("invalid CAN record on channel 1: 11-bit ID exceeds 0x7FF".into()));
+                    }
+                    (1, 2, Some(ch))
+                } else {
+                    return Err(err("invalid CAN record on channel 1: insufficient bytes".into()));
+                }
+            } else if let Some((stored_offset, stored_width)) = state.file_layout {
+                // Use file-level layout for other channels
+                (stored_offset, stored_width, Some(ch))
+            } else if bytes.len() >= 5 {
+                // First frame on unknown channel: infer from ID value
+                let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                if id > 0x7FF && (id & 0xFFFF0000) != 0 {
+                    state.file_layout = Some((1, 4));
+                    (1, 4, Some(ch))
+                } else {
+                    state.file_layout = Some((1, 4)); // 11-bit ID encoded in 4 bytes
+                    (1, 4, Some(ch))
+                }
+            } else if bytes.len() >= 3 {
+                let id = u16::from_be_bytes([bytes[1], bytes[2]]);
+                if id > 0x7FF {
+                    return Err(err("invalid CAN record: 11-bit ID exceeds 0x7FF".into()));
+                }
+                state.file_layout = Some((1, 2));
+                (1, 2, Some(ch))
+            } else {
+                return Err(err("invalid CAN record with flag but insufficient bytes".into()));
+            }
+        } else if bytes.len() >= 2 {
+            // No flag byte
+            if let Some((stored_offset, stored_width)) = state.file_layout {
+                // Use file-level layout
+                (stored_offset, stored_width, None)
+            } else if bytes.len() >= 4 {
+                // First frame without flag: infer from ID value
+                let id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if id > 0x7FF && (id & 0xFFFF0000) != 0 {
+                    // True 29-bit ID
+                    state.file_layout = Some((0, 4));
+                    (0, 4, None)
+                } else {
+                    // 11-bit ID encoded in 4 bytes
+                    state.file_layout = Some((0, 4));
+                    (0, 4, None)
+                }
+            } else {
+                // 2 bytes = 11-bit ID
+                let id = u16::from_be_bytes([bytes[0], bytes[1]]);
+                if id > 0x7FF {
+                    return Err(err("invalid CAN record: 11-bit ID exceeds 0x7FF".into()));
+                }
+                state.file_layout = Some((0, 2));
+                (0, 2, None)
+            }
+        } else {
+            return Err(err("cannot determine CAN layout; need at least 2 bytes after timestamp".into()));
         };
+
         let header = offset + width;
         if bytes.len() < header || bytes.len() > header + 8 {
             return Err(err(format!(
@@ -181,8 +283,6 @@ impl ToolTextParser {
                 bytes.len()
             )));
         }
-        state.layout = Some((offset, width));
-        let channel = (offset == 1).then_some(bytes[0]);
         let id_bytes = &bytes[offset..header];
         let extended = id_bytes.len() == 4;
         let id = if extended {
