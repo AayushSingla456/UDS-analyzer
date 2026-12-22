@@ -43,14 +43,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
         };
         ui.colored_label(egui::Color32::LIGHT_YELLOW, message);
     }
-    egui::ScrollArea::horizontal()
-        .id_salt("did_horizontal")
+    egui::ScrollArea::vertical()
+        .id_salt("did_vertical")
         .show(ui, |ui| {
-            let height = (ui.available_height() * 0.5).max(100.0);
-            TableBuilder::new(ui)
-                .id_salt("did_history")
-                .striped(true)
-                .max_scroll_height(height)
+            egui::ScrollArea::horizontal()
+                .id_salt("did_horizontal")
+                .show(ui, |ui| {
+                    let height = ui.available_height().max(100.0);
+                    TableBuilder::new(ui)
+                        .id_salt("did_history")
+                        .striped(true)
+                        .max_scroll_height(height)
                 .column(Column::exact(45.0))
                 .column(Column::exact(130.0))
                 .column(Column::exact(160.0))
@@ -112,6 +115,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                         }
                     });
                 });
+            });
         });
     egui::ScrollArea::vertical()
         .id_salt("did_detail")

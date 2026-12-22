@@ -88,13 +88,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
     }
 
     let table_height = (ui.available_height() * 0.55).max(120.0);
-    egui::ScrollArea::horizontal()
-        .id_salt("can_traffic_h")
+    egui::ScrollArea::vertical()
+        .id_salt("can_traffic_v")
         .show(ui, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("can_traffic_table")
-                .striped(true)
-                .max_scroll_height(table_height)
+            egui::ScrollArea::horizontal()
+                .id_salt("can_traffic_h")
+                .show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .id_salt("can_traffic_table")
+                        .striped(true)
+                        .max_scroll_height(table_height)
                 .column(Column::exact(110.0))
                 .column(Column::exact(330.0))
                 .column(Column::exact(80.0))
@@ -179,23 +182,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                         });
                     });
                 });
-        });
-
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .id_salt("can_detail")
-        .show(ui, |ui| {
-            let selected = app.can_selected.and_then(|(ext, id)| {
-                report
-                    .can_traffic
-                    .iter()
-                    .find(|c| c.extended == ext && c.id == id)
             });
-            let Some(c) = selected else {
-                ui.weak("Select a CAN ID (click its identifier) to see timing, payload and J1939 detail.");
-                return;
-            };
-            ui.strong(format!("{} — {}", c.id_hex, kind_label(c)));
+
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("can_detail")
+                .show(ui, |ui| {
+                    let selected = app.can_selected.and_then(|(ext, id)| {
+                        report
+                            .can_traffic
+                            .iter()
+                            .find(|c| c.extended == ext && c.id == id)
+                    });
+                    if let Some(c) = selected {
+                        ui.strong(format!("{} — {}", c.id_hex, kind_label(c)));
             ui.monospace(format!(
                 "{} frames · DLC {} · {} .. {} ({})",
                 c.frames,
@@ -243,5 +243,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                     "UDS diagnostic identifier — see Messages, DID Timeline and DIDs & DTCs for decoded traffic.",
                 );
             }
+        }
+        });
         });
 }
