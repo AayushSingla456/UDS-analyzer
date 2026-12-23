@@ -23,14 +23,14 @@ use crate::model::CanFrame;
 
 pub struct ToolTextParser;
 
-#[derive(Default)]
-struct LineState {
+#[derive(Default, Debug, Clone)]
+pub struct LineState {
     /// File-level layout: Some((flag_offset, id_width)) once determined, None initially.
     /// flag_offset = 1 if flag byte present, 0 if no flag. id_width = 2 or 4.
-    file_layout: Option<(usize, usize)>,
-    prev_ts: Option<u64>,
+    pub file_layout: Option<(usize, usize)>,
+    pub prev_ts: Option<u64>,
     /// Added to every raw timestamp to compensate for day wraps (86400 s each).
-    day_offset: u64,
+    pub day_offset: u64,
 }
 
 impl ToolTextParser {
@@ -102,7 +102,7 @@ impl ToolTextParser {
         Some(us)
     }
 
-    fn parse_line(
+    pub fn parse_line(
         &self,
         line: &str,
         line_no: usize,

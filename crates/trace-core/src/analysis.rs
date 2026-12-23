@@ -35,9 +35,97 @@ pub enum Severity {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AnomalyConfig {
+    /// Minimum frames required to trigger frozen payload anomaly.
+    #[serde(default = "default_min_frames_frozen")]
+    pub min_frames_frozen: usize,
+    /// Maximum gap multiplier (gap / avg_gap) to trigger gap anomaly.
+    #[serde(default = "default_gap_multiplier")]
+    pub gap_multiplier: f64,
+    /// Minimum gap duration to consider (µs).
+    #[serde(default = "default_min_gap_us")]
+    pub min_gap_us: u64,
+    /// Enable frozen payload anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_frozen_payload: bool,
+    /// Enable gap anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_gaps: bool,
+    /// Enable sequence gap detection in trace file.
+    #[serde(default = "default_true")]
+    pub detect_sequence_gaps: bool,
+    /// Enable implausibly fast response detection.
+    #[serde(default = "default_true")]
+    pub detect_implausibly_fast: bool,
+    /// Enable P2 violation detection.
+    #[serde(default = "default_true")]
+    pub detect_p2_violations: bool,
+    /// Enable P2* violation detection.
+    #[serde(default = "default_true")]
+    pub detect_p2_star_violations: bool,
+    /// Enable no-response anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_no_response: bool,
+    /// Enable unsolicited response anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_unsolicited_response: bool,
+    /// Enable alarming NRC detection.
+    #[serde(default = "default_true")]
+    pub detect_alarming_nrc: bool,
+    /// Enable ISO-TP issue detection.
+    #[serde(default = "default_true")]
+    pub detect_iso_tp_issues: bool,
+    /// Enable download anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_download_anomalies: bool,
+    /// Enable security access anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_security_anomalies: bool,
+    /// Enable session anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_session_anomalies: bool,
+    /// Enable counter jump anomaly detection.
+    #[serde(default = "default_true")]
+    pub detect_counter_jumps: bool,
+    /// Enable checksum validation for known CAN IDs.
+    #[serde(default = "default_false")]
+    pub validate_checksums: bool,
+    /// Enable gateway routing anomaly detection.
+    #[serde(default = "default_false")]
+    pub detect_gateway_routing: bool,
+    /// Enable diagnostic session timeout tracking.
+    #[serde(default = "default_false")]
+    pub track_session_timeouts: bool,
+    /// Enable download integrity checks (CRC validation).
+    #[serde(default = "default_false")]
+    pub validate_download_crc: bool,
+    /// Minimum frames for session timeout tracking.
+    #[serde(default = "default_min_session_frames")]
+    pub min_session_frames: usize,
+    /// Session timeout threshold (µs).
+    #[serde(default = "default_session_timeout_us")]
+    pub session_timeout_us: u64,
+    /// First responses faster than this are counted as implausible (µs).
+    #[serde(default = "default_implausibly_fast_us")]
+    pub implausibly_fast_us: u64,
+}
+
+fn default_min_frames_frozen() -> usize { 20 }
+fn default_gap_multiplier() -> f64 { 10.0 }
+fn default_min_gap_us() -> u64 { 1_000_000 }
+fn default_true() -> bool { true }
+fn default_false() -> bool { false }
+fn default_min_session_frames() -> usize { 5 }
+fn default_session_timeout_us() -> u64 { 5_000_000 } // 5 seconds
+fn default_implausibly_fast_us() -> u64 { 1_000 }
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AnalysisConfig {
     /// Overrides the database's `p2_star_unit_ms` when set.
     pub p2_star_unit_ms: Option<u32>,
+    /// Anomaly detection configuration.
+    #[serde(default)]
+    pub anomaly_config: AnomalyConfig,
     /// First responses faster than this are counted as implausible (µs).
     /// Real CAN diagnostics cannot answer within a few hundred microseconds.
     pub implausibly_fast_us: u64,
@@ -47,6 +135,38 @@ impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
             p2_star_unit_ms: None,
+            anomaly_config: AnomalyConfig::default(),
+            implausibly_fast_us: 1_000,
+        }
+    }
+}
+
+impl Default for AnomalyConfig {
+    fn default() -> Self {
+        Self {
+            min_frames_frozen: 20,
+            gap_multiplier: 10.0,
+            min_gap_us: 1_000_000,
+            detect_frozen_payload: true,
+            detect_gaps: true,
+            detect_sequence_gaps: true,
+            detect_implausibly_fast: true,
+            detect_p2_violations: true,
+            detect_p2_star_violations: true,
+            detect_no_response: true,
+            detect_unsolicited_response: true,
+            detect_alarming_nrc: true,
+            detect_iso_tp_issues: true,
+            detect_download_anomalies: true,
+            detect_security_anomalies: true,
+            detect_session_anomalies: true,
+            detect_counter_jumps: true,
+            validate_checksums: false,
+            detect_gateway_routing: false,
+            track_session_timeouts: false,
+            validate_download_crc: false,
+            min_session_frames: 5,
+            session_timeout_us: 5_000_000,
             implausibly_fast_us: 1_000,
         }
     }
@@ -1027,51 +1147,57 @@ pub fn analyze(
     }
 
     // ---- anomalies (non-timing, non-download) ------------------------------------------
-    for ex in &analysis.exchanges {
-        match (&ex.request, &ex.response) {
-            (Some(req), None) if ex.expects_response => {
-                // skip 0x10 — already reported in the sessions section
-                if req.sid == 0x10 {
-                    continue;
+    if config.anomaly_config.detect_no_response {
+        for ex in &analysis.exchanges {
+            match (&ex.request, &ex.response) {
+                (Some(req), None) if ex.expects_response => {
+                    // skip 0x10 — already reported in the sessions section
+                    if req.sid == 0x10 {
+                        continue;
+                    }
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        kind: "no_response".to_string(),
+                        timestamp_us: Some(req.start_us()),
+                        frame_seq: Some(req.tp.start.seq),
+                        message: format!(
+                            "no response to {} (SID 0x{:02X})",
+                            req.service_name(),
+                            req.sid
+                        ),
+                    });
                 }
-                anomalies.push(Anomaly {
-                    severity: Severity::Error,
-                    kind: "no_response".to_string(),
-                    timestamp_us: Some(req.start_us()),
-                    frame_seq: Some(req.tp.start.seq),
-                    message: format!(
-                        "no response to {} (SID 0x{:02X})",
-                        req.service_name(),
-                        req.sid
-                    ),
-                });
+                (None, Some(resp)) => anomalies.push(Anomaly {
+                    severity: Severity::Warning,
+                    kind: "unsolicited_response".to_string(),
+                    timestamp_us: Some(resp.start_us()),
+                    frame_seq: Some(resp.tp.start.seq),
+                    message: format!("unsolicited {}", resp.service_name()),
+                }),
+                _ => {}
             }
-            (None, Some(resp)) => anomalies.push(Anomaly {
-                severity: Severity::Warning,
-                kind: "unsolicited_response".to_string(),
-                timestamp_us: Some(resp.start_us()),
-                frame_seq: Some(resp.tp.start.seq),
-                message: format!("unsolicited {}", resp.service_name()),
-            }),
-            _ => {}
         }
-        // alarming negative responses
-        if let Some(resp) = &ex.response {
-            if resp.kind == MessageKind::NegativeResponse {
-                if let Some(nrc) = resp.nrc {
-                    let alarming = matches!(nrc, 0x24 | 0x33 | 0x35 | 0x36 | 0x73);
-                    if alarming {
-                        anomalies.push(Anomaly {
-                            severity: Severity::Warning,
-                            kind: "nrc".to_string(),
-                            timestamp_us: Some(resp.start_us()),
-                            frame_seq: Some(resp.tp.start.seq),
-                            message: format!(
-                                "{} rejected with NRC 0x{nrc:02X} ({})",
-                                resp.service_name(),
-                                tables::nrc_name(nrc).unwrap_or("unknown")
-                            ),
-                        });
+    }
+    
+    if config.anomaly_config.detect_alarming_nrc {
+        for ex in &analysis.exchanges {
+            if let Some(resp) = &ex.response {
+                if resp.kind == MessageKind::NegativeResponse {
+                    if let Some(nrc) = resp.nrc {
+                        let alarming = matches!(nrc, 0x24 | 0x33 | 0x35 | 0x36 | 0x73);
+                        if alarming {
+                            anomalies.push(Anomaly {
+                                severity: Severity::Warning,
+                                kind: "nrc".to_string(),
+                                timestamp_us: Some(resp.start_us()),
+                                frame_seq: Some(resp.tp.start.seq),
+                                message: format!(
+                                    "{} rejected with NRC 0x{nrc:02X} ({})",
+                                    resp.service_name(),
+                                    tables::nrc_name(nrc).unwrap_or("unknown")
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -1079,61 +1205,65 @@ pub fn analyze(
     }
 
     // ISO-TP issues
-    for m in &analysis.reassembled.messages {
-        for issue in &m.issues {
-            let severity = match issue.kind {
-                IsoTpIssueKind::LengthMismatch => Severity::Warning,
-                _ => Severity::Error,
-            };
+    if config.anomaly_config.detect_iso_tp_issues {
+        for m in &analysis.reassembled.messages {
+            for issue in &m.issues {
+                let severity = match issue.kind {
+                    IsoTpIssueKind::LengthMismatch => Severity::Warning,
+                    _ => Severity::Error,
+                };
+                anomalies.push(Anomaly {
+                    severity,
+                    kind: format!("iso_tp_{:?}", issue.kind).to_lowercase(),
+                    timestamp_us: Some(m.start.timestamp_us),
+                    frame_seq: Some(issue.frame_seq),
+                    message: format!(
+                        "ISO-TP {:?} from 0x{:08X}: {}",
+                        issue.kind, m.sender_id, issue.detail
+                    ),
+                });
+            }
+        }
+        for issue in &analysis.reassembled.issues {
             anomalies.push(Anomaly {
-                severity,
+                severity: Severity::Error,
                 kind: format!("iso_tp_{:?}", issue.kind).to_lowercase(),
-                timestamp_us: Some(m.start.timestamp_us),
+                timestamp_us: None,
                 frame_seq: Some(issue.frame_seq),
+                message: format!("ISO-TP {:?}: {}", issue.kind, issue.detail),
+            });
+        }
+    }
+
+    // trace file sequence gaps (dropped lines)
+    if config.anomaly_config.detect_sequence_gaps {
+        let mut gaps = 0usize;
+        let mut first_gap: Option<(u64, u64)> = None;
+        for w in frames.windows(2) {
+            if w[1].seq != w[0].seq + 1 {
+                gaps += 1;
+                if first_gap.is_none() {
+                    first_gap = Some((w[0].seq, w[1].seq));
+                }
+            }
+        }
+        if gaps > 0 {
+            anomalies.push(Anomaly {
+                severity: Severity::Warning,
+                kind: "sequence_gap".to_string(),
+                timestamp_us: None,
+                frame_seq: first_gap.map(|(_, b)| b),
                 message: format!(
-                    "ISO-TP {:?} from 0x{:08X}: {}",
-                    issue.kind, m.sender_id, issue.detail
+                    "{gaps} frame-counter gap(s) in the trace file (first: {} -> {})",
+                    first_gap.map(|(a, _)| a).unwrap_or(0),
+                    first_gap.map(|(_, b)| b).unwrap_or(0)
                 ),
             });
         }
     }
-    for issue in &analysis.reassembled.issues {
-        anomalies.push(Anomaly {
-            severity: Severity::Error,
-            kind: format!("iso_tp_{:?}", issue.kind).to_lowercase(),
-            timestamp_us: None,
-            frame_seq: Some(issue.frame_seq),
-            message: format!("ISO-TP {:?}: {}", issue.kind, issue.detail),
-        });
-    }
-
-    // trace file sequence gaps (dropped lines)
-    let mut gaps = 0usize;
-    let mut first_gap: Option<(u64, u64)> = None;
-    for w in frames.windows(2) {
-        if w[1].seq != w[0].seq + 1 {
-            gaps += 1;
-            if first_gap.is_none() {
-                first_gap = Some((w[0].seq, w[1].seq));
-            }
-        }
-    }
-    if gaps > 0 {
-        anomalies.push(Anomaly {
-            severity: Severity::Warning,
-            kind: "sequence_gap".to_string(),
-            timestamp_us: None,
-            frame_seq: first_gap.map(|(_, b)| b),
-            message: format!(
-                "{gaps} frame-counter gap(s) in the trace file (first: {} -> {})",
-                first_gap.map(|(a, _)| a).unwrap_or(0),
-                first_gap.map(|(_, b)| b).unwrap_or(0)
-            ),
-        });
-    }
 
     // implausibly fast responses: one summary anomaly
-    if implausibly_fast > 0 {
+    if config.anomaly_config.detect_implausibly_fast && implausibly_fast > 0 {
         anomalies.push(Anomaly {
             severity: Severity::Info,
             kind: "implausibly_fast".to_string(),
@@ -1142,11 +1272,11 @@ pub fn analyze(
             message: format!(
                 "{implausibly_fast} response(s) arrived faster than {} µs — physically implausible on real CAN; \
                  the trace may be replayed/simulated or the timestamps coarse",
-                config.implausibly_fast_us
+                config.anomaly_config.implausibly_fast_us
             ),
         });
     }
-    if p2_violations > 0 {
+    if config.anomaly_config.detect_p2_violations && p2_violations > 0 {
         anomalies.push(Anomaly {
             severity: Severity::Warning,
             kind: "p2_violation".to_string(),
@@ -1158,7 +1288,7 @@ pub fn analyze(
             ),
         });
     }
-    if p2_star_violations > 0 {
+    if config.anomaly_config.detect_p2_star_violations && p2_star_violations > 0 {
         anomalies.push(Anomaly {
             severity: Severity::Warning,
             kind: "p2_star_violation".to_string(),
@@ -1168,7 +1298,7 @@ pub fn analyze(
                 "{p2_star_violations} response(s) exceeded the announced P2* time ({} ms, unit {} ms) — \
                  check the p2_star_unit_ms setting if the ECU uses 100 ms units",
                 p2_star_raw.unwrap_or(0),
-                p2_star_unit
+                config.p2_star_unit_ms.unwrap_or(config.anomaly_config.gap_multiplier as u32)
             ),
         });
     }
@@ -1234,6 +1364,198 @@ pub fn analyze(
                 names.join(", ")
             ),
         });
+    }
+
+    // sort: severity descending, then by timestamp
+    anomalies.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.timestamp_us.cmp(&b.timestamp_us))
+    });
+
+    // ---- NEW PHASE 3 FEATURES ----------------------------------------------------
+
+    // Checksum validation for known CAN IDs (when enabled in config)
+    if config.anomaly_config.validate_checksums {
+        let mut checksum_errors = 0usize;
+        for m in &analysis.messages {
+            // Only validate for known CAN IDs with known checksum positions
+            // This is a placeholder - in production, you'd have a database of CAN IDs with checksum positions
+            if m.tp.payload.len() >= 2 {
+                // Example: last byte is checksum (XOR of all previous bytes)
+                let expected_checksum = m.tp.payload.iter().take(m.tp.payload.len() - 1).fold(0u8, |acc, b| acc ^ b);
+                let actual_checksum = *m.tp.payload.last().unwrap();
+                if expected_checksum != actual_checksum {
+                    checksum_errors += 1;
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        kind: "checksum_error".to_string(),
+                        timestamp_us: Some(m.tp.start.timestamp_us),
+                        frame_seq: Some(m.tp.start.seq),
+                        message: format!(
+                            "Checksum error on CAN ID 0x{:08X}: expected 0x{:02X}, got 0x{:02X}",
+                            m.tp.sender_id, expected_checksum, actual_checksum
+                        ),
+                    });
+                }
+            }
+        }
+        if checksum_errors > 0 {
+            anomalies.push(Anomaly {
+                severity: Severity::Error,
+                kind: "checksum_error_summary".to_string(),
+                timestamp_us: None,
+                frame_seq: None,
+                message: format!("{} checksum error(s) detected", checksum_errors),
+            });
+        }
+    }
+
+    // Gateway routing anomaly detection
+    if config.anomaly_config.detect_gateway_routing {
+        // Track source-destination pairs for diagnostic traffic
+        // Gateway routing should follow specific patterns (e.g., tester -> gateway -> ECU)
+        use std::collections::HashMap;
+        let mut src_dst_pairs: HashMap<(u32, u32), usize> = HashMap::new();
+        for m in &analysis.messages {
+            // UdsMessage has tp field which is IsoTpMessage with sender_id
+            // The receiver_id is not directly on IsoTpMessage, so we infer from context
+            // For UDS, typically request goes from tester to ECU, response from ECU to tester
+            if m.tp.sender_id != 0 {
+                // We don't have receiver_id directly, so we'll track sender_id only for now
+                // This is a placeholder for gateway routing detection
+                *src_dst_pairs.entry((m.tp.sender_id, 0)).or_insert(0) += 1;
+            }
+        }
+        
+        // Check for unexpected routing patterns
+        // Expected: tester -> gateway, gateway -> ECU, ECU -> gateway, gateway -> tester
+        // Unexpected: tester -> ECU directly (unless functional addressing)
+        for ((src, _dst), count) in src_dst_pairs {
+            // Check if this is a known valid pattern
+            let is_physical_tester = src & 0x1FFF0000 == 0x18DA0000; // 18DAxxxx tester
+            // Note: receiver_id not available in IsoTpMessage, simplified check
+            
+            // Detect unexpected direct tester-to-ECU communication (bypassing gateway)
+            // This is a simplified check - in reality we'd need full src/dst pairs
+            if is_physical_tester && count > 100 {
+                anomalies.push(Anomaly {
+                    severity: Severity::Warning,
+                    kind: "gateway_routing_unexpected".to_string(),
+                    timestamp_us: None,
+                    frame_seq: None,
+                    message: format!(
+                        "High volume from tester 0x{:08X} ({} frames) - verify gateway routing is correct",
+                        src, count
+                    ),
+                });
+            }
+        }
+    }
+
+    // Diagnostic session timeout tracking
+    if config.anomaly_config.track_session_timeouts {
+        let mut session_starts: Vec<(u64, Option<u8>)> = Vec::new(); // (timestamp, session_type)
+        let mut last_session_end: Option<u64> = None;
+        
+        for ex in &analysis.exchanges {
+            if let Some(req) = &ex.request {
+                if req.sid == 0x10 { // DiagnosticSessionControl
+                    let session_type = match &req.decoded {
+                        Some(DecodedService::SessionControl(d)) => d.session,
+                        _ => None,
+                    };
+                    session_starts.push((req.start_us(), session_type));
+                    
+                    // Check if previous session was properly closed
+                    if let Some(last_end) = last_session_end {
+                        let gap = req.start_us().saturating_sub(last_end);
+                        if gap > config.anomaly_config.session_timeout_us {
+                            anomalies.push(Anomaly {
+                                severity: Severity::Warning,
+                                kind: "session_timeout".to_string(),
+                                timestamp_us: Some(req.start_us()),
+                                frame_seq: Some(req.tp.start.seq),
+                                message: format!(
+                                    "Long gap ({}) since last session ended - possible session timeout",
+                                    crate::format_duration_us(gap)
+                                ),
+                            });
+                        }
+                    }
+                }
+                
+                if let Some(resp) = &ex.response {
+                    if resp.sid == 0x50 { // SessionControl positive response
+                        last_session_end = Some(resp.start_us());
+                    }
+                }
+            }
+            
+            // Check if any session was left open at end of trace
+            if let Some((start_ts, session_type)) = session_starts.last() {
+                if last_session_end.is_none() || last_session_end.unwrap() < *start_ts {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Warning,
+                        kind: "session_left_open".to_string(),
+                        timestamp_us: Some(*start_ts),
+                        frame_seq: None,
+                        message: format!(
+                            "Session {:02X?} started at {} but never properly closed",
+                            session_type,
+                            crate::format_timestamp_us(*start_ts)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // Download integrity checks (CRC validation)
+    if config.anomaly_config.validate_download_crc {
+        for dl in &downloads {
+            // Check if download completed cleanly
+            if !dl.exited_cleanly {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    kind: "download_crc_mismatch".to_string(),
+                    timestamp_us: Some(dl.start_us),
+                    frame_seq: None,
+                    message: format!(
+                        "Download session at {} exited uncleanly - possible CRC mismatch or incomplete transfer",
+                        crate::format_timestamp_us(dl.start_us)
+                    ),
+                });
+            }
+            
+            // Check for block counter breaks which could indicate CRC issues
+            if dl.counter_breaks > 0 {
+                anomalies.push(Anomaly {
+                    severity: Severity::Warning,
+                    kind: "download_counter_break".to_string(),
+                    timestamp_us: Some(dl.start_us),
+                    frame_seq: None,
+                    message: format!(
+                        "Download session has {} block counter break(s) - possible data corruption or CRC issues",
+                        dl.counter_breaks
+                    ),
+                });
+            }
+            
+            // Check for oversized blocks which could indicate CRC calculation errors
+            if dl.oversized_blocks > 0 {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    kind: "download_oversized_block".to_string(),
+                    timestamp_us: Some(dl.start_us),
+                    frame_seq: None,
+                    message: format!(
+                        "Download session has {} oversized block(s) - possible CRC calculation error",
+                        dl.oversized_blocks
+                    ),
+                });
+            }
+        }
     }
 
     // sort: severity descending, then by timestamp

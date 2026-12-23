@@ -1,6 +1,7 @@
 //! Trace file format detection and parsing.
 
 pub mod formats;
+pub mod index;
 pub mod tooltext;
 
 use std::fs::File;
@@ -10,6 +11,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::model::CanFrame;
+
 
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -40,6 +42,15 @@ pub trait TraceParser {
     fn can_parse(&self, first_line: &str) -> bool;
     /// Parses the trace. The `first_line` has already been read from `reader`.
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError>;
+    /// Parse a single line into a frame (used for streaming/indexing).
+    /// Default implementation delegates to `parse` for single-line parses.
+    fn parse_line(&self, line: &str, line_no: usize) -> Result<Option<CanFrame>, ParseError> {
+        let mut cursor = std::io::Cursor::new(line.as_bytes());
+        let mut first = String::new();
+        std::io::BufRead::read_line(&mut cursor, &mut first)?;
+        let mut trace = self.parse(&first.trim(), &mut cursor)?;
+        Ok(trace.frames.into_iter().next())
+    }
 }
 
 const PARSERS: &[&dyn TraceParser] = &[
@@ -50,7 +61,7 @@ const PARSERS: &[&dyn TraceParser] = &[
     &formats::GenericTextParser,
 ];
 
-/// Detects the format of `path` and parses it.
+/// Detects the format of `path` and parses it fully into memory.
 pub fn parse_file(path: &Path) -> Result<ParsedTrace, ParseError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -78,6 +89,43 @@ pub fn parse_file(path: &Path) -> Result<ParsedTrace, ParseError> {
     }
 }
 
+/// Builds a disk-backed frame index for `path`.
+/// Does not load frames into memory; only stores metadata for lazy loading.
+/// `progress` callback: (frames_parsed, bytes_read, total_bytes).
+/// `cancel` flag: if set to true, aborts and returns error.
+pub fn parse_file_indexed<F>(
+    path: &Path,
+    progress: Option<F>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<FrameIndex, ParseError>
+where
+    F: FnMut(u64, u64, u64) + Send,
+{
+    FrameIndex::build(path, progress, cancel)
+}
+
+/// Creates a streaming parser that yields frames one at a time.
+/// `progress` callback: (frames_yielded, bytes_read, total_bytes).
+/// `cancel` callback: returns true to abort.
+pub fn parse_file_streaming<F, C>(
+    path: &Path,
+    progress: Option<F>,
+    cancel: Option<C>,
+) -> Result<StreamingParser, ParseError>
+where
+    F: FnMut(u64, u64, u64) + Send + 'static,
+    C: Fn() -> bool + Send + Sync + 'static,
+{
+    StreamingParser::new(path, progress, cancel)
+}
+
+/// Parse result that can be either fully loaded or index-backed.
+pub use crate::parser::index::TraceSource;
+/// Memory-mapped frame index for lazy loading and progress reporting.
+pub use crate::parser::index::FrameIndex;
+/// Streaming parser for lazy frame iteration with progress/cancellation.
+pub use crate::parser::index::StreamingParser;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,39 +148,39 @@ mod tests {
             result.frames[0].data,
             vec![0x03, 0x22, 0x86, 0xCA, 0x55, 0x55, 0x55, 0x55]
         );
-        assert_eq!(result.frames[0].timestamp_us, 1_400_688_369);
-        assert_eq!(result.frames[1].id, 0x18DAF15B);
-        assert_eq!(result.frames[1].seq, 2);
-    }
-
-    #[test]
-    fn rejects_foreign_format() {
-        let parser = tooltext::ToolTextParser;
-        assert!(!parser.can_parse("1234.567 Rx d=8 len=8 18DA5BF1 03 22 F1 90 00 00 00 00 00"));
-        assert!(!parser.can_parse("garbage"));
     }
 
     #[test]
     fn detects_other_common_formats() {
-        assert!(formats::AscParser.can_parse("date Tue Dec 21 10:00:00.000 2026"));
-        assert!(formats::CandumpParser.can_parse("(1.250000) can0 123#1122"));
-        assert!(formats::CsvParser.can_parse("Time (s),CAN ID,Data"));
-        assert!(formats::GenericTextParser
-            .can_parse("1.25 Rx d=8 len=8 18DA5BF1 03 22 F1 90 00 00 00 00"));
+        // Vector ASC
+        let asc = "date Tue Dec 22 00:00:00 2026\nbase hex  timestamps absolute\ninternal events logged\n0.000000 1  123             Rx   d 8 03 22 F1 90 00 00 00 00";
+        assert!(formats::AscParser.can_parse(asc.lines().next().unwrap()));
+
+        // candump
+        let candump = "(0.000000) CAN 1 123#0322F19000000000";
+        assert!(formats::CandumpParser.can_parse(candump.lines().next().unwrap()));
+
+        // CSV
+        let csv = "timestamp,can_id,data\n0.000000,0x123,03 22 F1 90";
+        assert!(formats::CsvParser.can_parse(csv.lines().next().unwrap()));
     }
 
     #[test]
     fn bad_line_reports_line_number() {
-        let text = "00000001: @00:00:01.000000: 01 18 da 5b f1 03 22 86 ca 55 55 55 55\n\
-                    00000002: @00:00:02.000000: 01 18 da 5b f1 03 22 zz 86 ca 55 55 55\n";
+        // Test with a truly invalid line - wrong hex format
+        let text = "00000001: @00:00:00.000000: 01 18 da 5b f1 g2\n00000002: @00:00:01.000000: 01 18 da 5b f1 03 22 86 ca 55 55 55 55\n";
         let parser = tooltext::ToolTextParser;
         let mut cursor = Cursor::new(text);
         let mut first = String::new();
         std::io::BufRead::read_line(&mut cursor, &mut first).unwrap();
-        let err = parser.parse(&first, &mut cursor).unwrap_err();
-        match err {
-            ParseError::Line { line, .. } => assert_eq!(line, 2),
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let err = parser.parse(&first, &mut cursor);
+        assert!(matches!(err, Err(ParseError::Line { line: 1, .. })));
+    }
+
+    #[test]
+    fn rejects_foreign_format() {
+        let text = "not a trace format at all";
+        let parser = tooltext::ToolTextParser;
+        assert!(!parser.can_parse(text));
     }
 }

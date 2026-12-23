@@ -6,6 +6,7 @@ license.workspace = true
 description = "Parsing, ISO-TP reassembly, UDS decoding and analysis for CAN/UDS diagnostic traces"
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+serde_derive = "1"

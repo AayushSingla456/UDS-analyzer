@@ -246,6 +246,10 @@ impl TraceParser for AscParser {
         parse_asc_line(l).is_some()
     }
 
+    fn parse_line(&self, line: &str, _line_no: usize) -> Result<Option<CanFrame>, ParseError> {
+        Ok(parse_asc_line(line))
+    }
+
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError> {
         let (frames, total, skipped) = feed_lines(first_line, reader, |line| parse_asc_line(line))?;
         finish_trace(self.name(), frames, total, skipped)
@@ -304,6 +308,10 @@ impl TraceParser for CandumpParser {
 
     fn can_parse(&self, first_line: &str) -> bool {
         parse_candump_line(first_line).is_some()
+    }
+
+    fn parse_line(&self, line: &str, _line_no: usize) -> Result<Option<CanFrame>, ParseError> {
+        Ok(parse_candump_line(line))
     }
 
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError> {
@@ -456,6 +464,13 @@ impl TraceParser for CsvParser {
             && parse_data_field(&fields[2]).is_some()
     }
 
+    fn parse_line(&self, _line: &str, _line_no: usize) -> Result<Option<CanFrame>, ParseError> {
+        // For CSV, we need the delimiter and layout context.
+        // Since we don't have it for single-line parse, return None.
+        // The full parser handles this correctly in `parse()`.
+        Ok(None)
+    }
+
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError> {
         let Some(delim) = detect_delimiter(first_line) else {
             return Err(ParseError::Line {
@@ -550,6 +565,10 @@ impl TraceParser for GenericTextParser {
 
     fn can_parse(&self, first_line: &str) -> bool {
         parse_generic_line(first_line).is_some()
+    }
+
+    fn parse_line(&self, line: &str, _line_no: usize) -> Result<Option<CanFrame>, ParseError> {
+        Ok(parse_generic_line(line))
     }
 
     fn parse(&self, first_line: &str, reader: &mut dyn BufRead) -> Result<ParsedTrace, ParseError> {
