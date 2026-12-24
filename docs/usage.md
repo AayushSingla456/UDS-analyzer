@@ -10,8 +10,6 @@
 1. [Quickstart & Building](#quickstart--building)
 2. [CLI Reference](#cli-reference)
    - [analyze](#analyze)
-   - [diff](#diff)
-   - [rca](#rca)
 3. [GUI Reference](#gui-reference)
    - [Top Toolbar](#top-toolbar)
    - [Tab-by-Tab Walkthrough](#tab-by-tab-walkthrough)
@@ -22,8 +20,6 @@
      - DID History
      - CAN Traffic
      - Anomalies
-     - Diff
-     - RCA
 4. [Sample Output](#sample-output)
 5. [P2\* Unit Note](#p2-star-unit-note)
 6. [Trace Database Format](#trace-database-format)
@@ -73,37 +69,6 @@ uds-cli analyze TRACE [-d|--db DB] [-o|--output PATH] [--json] [--p2-star-unit M
 & "C:\Users\aayus\Desktop\uds-trace-analyzer\target\release\uds-cli.exe" analyze "C:\Users\aayus\Desktop\uds-trace-analyzer\samples\2450K module trace 2.txt" > gui_output.txt 2>&1
 ```
 
-### `diff`
-
-```
-uds-cli diff TRACE_A TRACE_B [-d|--db-a DB_A] [-d|--db-b DB_B] [-o|--output PATH] [--json] [--p2-star-unit MS]
-```
-
-| Flag | Description |
-|------|-------------|
-| `TRACE_A` | Positional path to the baseline trace |
-| `TRACE_B` | Positional path to the test trace |
-| `-d, --db-a` | Path to a TraceDb JSON for Trace A |
-| `-d, --db-b` | Path to a TraceDb JSON for Trace B |
-| `-o, --output` | Output path for the DiffReport |
-| `--json` | Emit JSON output |
-| `--p2-star-unit MS` | P2\* unit in milliseconds; `auto` for auto-detect |
-
-### `rca`
-
-```
-uds-cli rca TRACE [-d|--db DB] [--compared TRACE2] [-o|--output PATH] [--json] [--p2-star-unit MS]
-```
-
-| Flag | Description |
-|------|-------------|
-| `TRACE` | Positional path to the primary trace |
-| `--compared TRACE2` | Optional second trace for comparative analysis |
-| `-d, --db` | Path to a TraceDb JSON |
-| `-d, --db-compared` | Path to a TraceDb JSON for the compared trace |
-| `-o, --output` | Output path for the RCA report |
-| `--json` | Emit JSON output |
-| `--p2-star-unit MS` | P2\* unit in milliseconds; `auto` for auto-detect |
 
 ---
 
@@ -117,13 +82,13 @@ The main window shows a top panel with the following controls:
 - **Load DB…** — File dialog to select a TraceDb JSON file. Updates `app.db` and triggers `reanalyze()`.
 - **P2\* unit combo** — Dropdown with options `auto`, `1 ms`, `100 ms`. Selects the unit for P2\* violations and anomaly detection.
 
-When a trace is loaded, analysis runs on a background thread. When both Trace A and Trace B are loaded (Diff tab) or when the RCA analysis conditions are met, the view updates automatically.
+When a trace is loaded, analysis runs on a background thread and the view updates automatically when the result is ready.
 
 ---
 
 ### Tab-by-Tab Walkthrough
 
-The GUI contains **9 tabs** accessible via a tab bar (using `#[pane(id="tab_name")]` scroll containers).
+The GUI contains **7 tabs** accessible via a tab bar (using `#[pane(id="tab_name")]` scroll containers).
 
 #### 1. Overview
 
@@ -191,38 +156,6 @@ This tab renders via `can_view.rs` and provides:
 - Click-to-expand shows evidence frames / timestamps
 
 Sections derived from `AnalysisReport.anomalies`: error / warning / info classifications.
-
-#### 8. Diff
-
-Rendered via `diff_view.rs`. Controls and layout:
-
-- **Trace A (Baseline)** panel — button **"Load Trace A…"** triggers `app.start_diff_load("a")`; optional **"Load DB A…"** for a TraceDb
-- **Trace B (Test)** panel — button **"Load Trace B…"** triggers `app.start_diff_load("b")`; optional **"Load DB B…"** for a TraceDb
-- When **both** Trace A and Trace B are loaded, the diff analysis runs automatically (via `app.reanalyze_diff()`)
-- **Diff report sections** (rendered after analysis):
-
-| Section | Content |
-|---|---|
-| Frame count & payload comparison | Number of frames differing, payload change stats |
-| DID read comparison | Values and timing differences per DID |
-| Ti**ng** diff | Timing deltas between corresponding exchanges |
-
-_No explicit "Compare" button exists — analysis is triggered automatically when both traces are loaded._
-
-#### 9. RCA (Root Cause Analysis)
-
-Rendered via `rca_view.rs`. Controls and layout:
-
-- **Load Trace…** button — `"Load Trace…"` triggers `app.start_rca_load("main")`; optional **"Load DB…"** for a TraceDb
-- **Compared With (Optional)…** button — `"Load Compared Trace…"` triggers `app.start_rca_load("compared")`; optional **"Load DB Compared…"**
-- When a main trace and an optional compared trace are loaded, RCA analysis runs automatically (via `app.reanalyze_rca()`)
-- **Hypotheses list** — each hypothesis has:
-  - **Confidence**: `High` / `Medium` / `Low`
-  - **Reasoning**: brief text explaining the causal chain
-  - **Evidence**: frame references or DID mismatches supporting the hypothesis
-- No explicit **"Analyze"** button — analysis is triggered when the required traces are loaded.
-
-> **Note:** A panic crash fix was applied to the RCA tab (ensuring UI does not panic when no traces are loaded). The view now safely guards against `None`/`empty` states.
 
 ---
 
@@ -325,7 +258,7 @@ The CLI and GUI both accept a DB path via `-d/--db`. If omitted, the system atte
 
 ## Appendix: Tab Enum
 
-The GUI `Tab` enum defines 9 tabs (in order):
+The GUI `Tab` enum defines 7 tabs (in order):
 
 ```rust
 enum Tab {
@@ -336,8 +269,6 @@ enum Tab {
     DidHistory,
     CanTraffic,
     Anomalies,
-    Diff,
-    Rca,
 }
 ```
 

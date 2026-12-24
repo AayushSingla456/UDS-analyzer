@@ -1,8 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod can_view;
-mod diff_view;
-mod rca_view;
 mod did_view;
 mod views;
 
@@ -21,8 +19,6 @@ enum Tab {
     DidHistory,
     CanTraffic,
     Anomalies,
-    Diff,
-    Rca,
 }
 
 enum LoadResult {
@@ -51,40 +47,6 @@ struct App {
     filter_cache: Option<(String, bool, Vec<usize>)>,
     // analysis config
     p2_star_unit: Option<u32>,
-    // diff state
-    diff_trace_a_path: Option<PathBuf>,
-    diff_trace_b_path: Option<PathBuf>,
-    diff_db_a_path: Option<PathBuf>,
-    diff_db_b_path: Option<PathBuf>,
-    diff_db_a: Option<TraceDb>,
-    diff_db_b: Option<TraceDb>,
-    diff_analysis_a: Option<Box<TraceAnalysis>>,
-    diff_analysis_b: Option<Box<TraceAnalysis>>,
-    diff_report: Option<trace_core::analysis::DiffReport>,
-    diff_loading: bool,
-    diff_load_rx: Option<mpsc::Receiver<DiffLoadResult>>,
-    diff_error: Option<String>,
-    // rca state
-    rca_trace_path: Option<PathBuf>,
-    rca_compared_path: Option<PathBuf>,
-    rca_db: Option<TraceDb>,
-    rca_db_compared: Option<TraceDb>,
-    rca_analysis: Option<Box<TraceAnalysis>>,
-    rca_analysis_compared: Option<Box<TraceAnalysis>>,
-    rca_report: Option<trace_core::analysis::RcaReport>,
-    rca_loading: bool,
-    rca_load_rx: Option<mpsc::Receiver<RcaLoadResult>>,
-    rca_error: Option<String>,
-}
-
-enum DiffLoadResult {
-    Ok(String, Box<trace_core::TraceAnalysis>),
-    Err(String),
-}
-
-enum RcaLoadResult {
-    Ok(String, Box<trace_core::TraceAnalysis>),
-    Err(String),
 }
 
 impl Default for App {
@@ -108,28 +70,6 @@ impl Default for App {
             selected: None,
             filter_cache: None,
             p2_star_unit: None,
-            diff_trace_a_path: None,
-            diff_trace_b_path: None,
-            diff_db_a_path: None,
-            diff_db_b_path: None,
-            diff_db_a: None,
-            diff_db_b: None,
-            diff_analysis_a: None,
-            diff_analysis_b: None,
-            diff_report: None,
-            diff_loading: false,
-            diff_load_rx: None,
-            diff_error: None,
-            rca_trace_path: None,
-            rca_compared_path: None,
-            rca_db: None,
-            rca_db_compared: None,
-            rca_analysis: None,
-            rca_analysis_compared: None,
-            rca_report: None,
-            rca_loading: false,
-            rca_load_rx: None,
-            rca_error: None,
         }
     }
 }
@@ -243,200 +183,6 @@ impl App {
         self.filter_cache = Some((key.0, key.1, out.clone()));
         out
     }
-
-    // ---- diff methods ------------------------------------------------------
-    fn start_diff_load(&mut self, which: &str) {
-        let path = match which {
-            "a" => self.diff_trace_a_path.clone(),
-            "b" => self.diff_trace_b_path.clone(),
-            _ => None,
-        };
-        let Some(path) = path else { return };
-        
-        self.diff_loading = true;
-        self.diff_error = None;
-        let (tx, rx) = mpsc::channel();
-        let which = which.to_string();
-        std::thread::spawn(move || {
-            let result = match trace_core::analyze_file(&path) {
-                Ok(analysis) => DiffLoadResult::Ok(which, Box::new(analysis)),
-                Err(e) => DiffLoadResult::Err(format!("{}: {e}", path.display())),
-            };
-            let _ = tx.send(result);
-        });
-        self.diff_load_rx = Some(rx);
-    }
-
-    fn poll_diff_load(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.diff_load_rx.take() else { return };
-        match rx.try_recv() {
-            Ok(DiffLoadResult::Ok(which, analysis)) => {
-                match which.as_str() {
-                    "a" => self.diff_analysis_a = Some(analysis),
-                    "b" => self.diff_analysis_b = Some(analysis),
-                    _ => {}
-                }
-                self.diff_loading = false;
-                self.reanalyze_diff();
-            }
-            Ok(DiffLoadResult::Err(msg)) => {
-                self.diff_loading = false;
-                self.diff_error = Some(msg);
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.diff_load_rx = Some(rx);
-                ctx.request_repaint();
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.diff_loading = false;
-                self.diff_error = Some("diff loader thread died unexpectedly".into());
-            }
-        }
-    }
-
-    fn reanalyze_diff(&mut self) {
-        if self.diff_analysis_a.is_none() || self.diff_analysis_b.is_none() {
-            return;
-        }
-        let config = AnalysisConfig {
-            p2_star_unit_ms: self.p2_star_unit,
-            ..Default::default()
-        };
-        let report_a = trace_core::analysis::analyze(
-            self.diff_analysis_a.as_ref().unwrap(),
-            self.diff_db_a.as_ref(),
-            &config,
-        );
-        let report_b = trace_core::analysis::analyze(
-            self.diff_analysis_b.as_ref().unwrap(),
-            self.diff_db_b.as_ref(),
-            &config,
-        );
-        self.diff_report = Some(trace_core::analysis::compare_reports(
-            &report_a,
-            &report_b,
-            self.diff_trace_a_path.as_ref().and_then(|p| p.to_str()),
-            self.diff_trace_b_path.as_ref().and_then(|p| p.to_str()),
-        ));
-    }
-
-    fn start_rca_load(&mut self, which: &str) {
-        let path = match which {
-            "main" => self.rca_trace_path.clone(),
-            "compared" => self.rca_compared_path.clone(),
-            _ => None,
-        };
-        let Some(path) = path else { return };
-
-        self.rca_loading = true;
-        self.rca_error = None;
-        let (tx, rx) = mpsc::channel();
-        let which = which.to_string();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                trace_core::analyze_file(&path)
-            }));
-            let result = match result {
-                Ok(Ok(analysis)) => RcaLoadResult::Ok(which, Box::new(analysis)),
-                Ok(Err(e)) => RcaLoadResult::Err(format!("{}: {e}", path.display())),
-                Err(panic) => {
-                    let msg = if let Some(s) = panic.downcast_ref::<&str>() {
-                        format!("analysis panicked: {s}")
-                    } else if let Some(s) = panic.downcast_ref::<String>() {
-                        format!("analysis panicked: {s}")
-                    } else {
-                        "analysis panicked with unknown error".to_string()
-                    };
-                    RcaLoadResult::Err(format!("{}: {msg}", path.display()))
-                }
-            };
-            let _ = tx.send(result);
-        });
-        self.rca_load_rx = Some(rx);
-    }
-
-    fn poll_rca_load(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.rca_load_rx.take() else { return };
-        match rx.try_recv() {
-            Ok(RcaLoadResult::Ok(which, analysis)) => {
-                match which.as_str() {
-                    "main" => self.rca_analysis = Some(analysis),
-                    "compared" => self.rca_analysis_compared = Some(analysis),
-                    _ => {}
-                }
-                self.rca_loading = false;
-                self.reanalyze_rca();
-            }
-            Ok(RcaLoadResult::Err(msg)) => {
-                self.rca_loading = false;
-                self.rca_error = Some(msg);
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.rca_load_rx = Some(rx);
-                ctx.request_repaint();
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.rca_loading = false;
-                self.rca_error = Some("rca loader thread died unexpectedly".into());
-            }
-        }
-    }
-
-    fn reanalyze_rca(&mut self) {
-        if self.rca_analysis.is_none() {
-            return;
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let config = AnalysisConfig {
-                p2_star_unit_ms: self.p2_star_unit,
-                ..Default::default()
-            };
-            let report = trace_core::analysis::analyze(
-                self.rca_analysis.as_ref().unwrap(),
-                self.rca_db.as_ref(),
-                &config,
-            );
-
-            let diff_report = if let Some(comp_analysis) = &self.rca_analysis_compared {
-                let comp_report = trace_core::analysis::analyze(
-                    comp_analysis,
-                    self.rca_db_compared.as_ref(),
-                    &config,
-                );
-                Some(trace_core::analysis::compare_reports(
-                    &report,
-                    &comp_report,
-                    self.rca_trace_path.as_ref().and_then(|p| p.to_str()),
-                    self.rca_compared_path.as_ref().and_then(|p| p.to_str()),
-                ))
-            } else {
-                None
-            };
-
-            trace_core::analysis::generate_rca_report(
-                &report,
-                diff_report.as_ref(),
-                self.rca_trace_path.as_ref().and_then(|p| p.to_str()),
-                self.rca_compared_path.as_ref().and_then(|p| p.to_str()),
-            )
-        }));
-        match result {
-            Ok(rca_report) => {
-                self.rca_report = Some(rca_report);
-                self.rca_error = None;
-            }
-            Err(panic) => {
-                let msg = if let Some(s) = panic.downcast_ref::<&str>() {
-                    s.to_string()
-                } else if let Some(s) = panic.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "unknown panic".to_string()
-                };
-                self.rca_error = Some(format!("RCA analysis failed: {msg}"));
-            }
-        }
-    }
 }
 
 impl eframe::App for App {
@@ -543,41 +289,25 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::DidHistory, "DID Timeline");
                 ui.selectable_value(&mut self.tab, Tab::CanTraffic, "CAN Traffic");
                 ui.selectable_value(&mut self.tab, Tab::Anomalies, "Anomalies");
-                ui.selectable_value(&mut self.tab, Tab::Diff, "Compare");
-                ui.selectable_value(&mut self.tab, Tab::Rca, "Root Cause");
             });
         });
 
-        // ---- empty state (only for non-Diff/Rca tabs) ---------------------------------------------------
+        // ---- empty state ---------------------------------------------------
         let Some(report) = self.report.take() else {
-            // On Diff/Rca tab, show the UI even without main trace
-            if self.tab == Tab::Diff {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    diff_view::show(self, ui);
-                });
-            } else if self.tab == Tab::Rca {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    rca_view::show(self, ui);
-                });
-            } else {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(80.0);
-                            ui.heading("UDS Trace Analyzer");
-                            ui.add_space(12.0);
-                            ui.label("Open a CAN/UDS diagnostic trace file to begin.");
-                            ui.label(
-                                "Supports Accelera/tool text, Vector ASC, candump, CSV/TSV and generic text traces. \
-                                 UDS/ISO-TP and generic CAN/J1939 traffic are analyzed.",
-                            );
-                        });
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.heading("UDS Trace Analyzer");
+                        ui.add_space(12.0);
+                        ui.label("Open a CAN/UDS diagnostic trace file to begin.");
+                        ui.label(
+                            "Supports Accelera/tool text, Vector ASC, candump, CSV/TSV and generic text traces. \
+                             UDS/ISO-TP and generic CAN/J1939 traffic are analyzed.",
+                        );
                     });
                 });
-            }
-            // poll diff/rca loading before returning
-            self.poll_diff_load(&ctx);
-            self.poll_rca_load(&ctx);
+            });
             return;
         };
 
@@ -589,13 +319,8 @@ impl eframe::App for App {
             Tab::DidHistory => did_view::show(self, ui, &report),
             Tab::CanTraffic => can_view::show(self, ui, &report),
             Tab::Anomalies => views::anomalies(ui, &report),
-            Tab::Diff => diff_view::show(self, ui),
-            Tab::Rca => rca_view::show(self, ui),
         });
         self.report = Some(report);
-        // poll diff/rca loading
-        self.poll_diff_load(&ctx);
-        self.poll_rca_load(&ctx);
     }
 }
 
