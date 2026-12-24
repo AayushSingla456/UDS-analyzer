@@ -4,9 +4,11 @@
 //! The output ([AnalysisReport]) is fully serializable so the CLI and GUI can
 //! render or export it as JSON.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Borrow;
 
 use serde::Serialize;
+use chrono;
 
 use crate::db::TraceDb;
 use crate::isotp::IsoTpIssueKind;
@@ -377,6 +379,270 @@ pub struct AnalysisReport {
     pub can_traffic: Vec<CanIdReport>,
     /// SAE J1939 DM1/DM2 fault codes (single-frame messages).
     pub j1939_dtcs: Vec<J1939DtcReport>,
+}
+
+// ========================================================================
+// Phase 4: Trace Comparison / Diff Engine
+// ========================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub enum DiffSide {
+    AOnly,
+    BOnly,
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameDiff {
+    pub total_a: usize,
+    pub total_b: usize,
+    pub common: usize,
+    pub a_only: usize,
+    pub b_only: usize,
+    pub payload_mismatches: Vec<FramePayloadMismatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FramePayloadMismatch {
+    pub index: usize,
+    pub can_id: u32,
+    pub timestamp_a: Option<u64>,
+    pub timestamp_b: Option<u64>,
+    pub payload_a: String,
+    pub payload_b: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DidDiff {
+    pub total_reads_a: usize,
+    pub total_reads_b: usize,
+    pub common_dids: Vec<u16>,
+    pub dids_only_in_a: Vec<u16>,
+    pub dids_only_in_b: Vec<u16>,
+    pub value_mismatches: Vec<DidValueMismatch>,
+    pub timing_mismatches: Vec<DidTimingMismatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DidValueMismatch {
+    pub did: u16,
+    pub occurrence_index: usize,
+    pub value_a: Option<String>,
+    pub value_b: Option<String>,
+    pub raw_a: Option<String>,
+    pub raw_b: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DidTimingMismatch {
+    pub did: u16,
+    pub occurrence_index: usize,
+    pub req_time_a: Option<u64>,
+    pub req_time_b: Option<u64>,
+    pub resp_time_a: Option<u64>,
+    pub resp_time_b: Option<u64>,
+    pub delta_a: Option<u64>,
+    pub delta_b: Option<u64>,
+    pub delta_diff_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingDiff {
+    pub p2_violations_a: usize,
+    pub p2_violations_b: usize,
+    pub p2_star_violations_a: usize,
+    pub p2_star_violations_b: usize,
+    pub implausibly_fast_a: usize,
+    pub implausibly_fast_b: usize,
+    pub slowest_exchanges_diff: Vec<SlowExchangeDiff>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlowExchangeDiff {
+    pub service: String,
+    pub timestamp_a: Option<u64>,
+    pub timestamp_b: Option<u64>,
+    pub delta_a: Option<u64>,
+    pub delta_b: Option<u64>,
+    pub delta_diff_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnomalyDiff {
+    pub total_a: usize,
+    pub total_b: usize,
+    pub common_kinds: Vec<String>,
+    pub only_in_a: Vec<String>,
+    pub only_in_b: Vec<String>,
+    pub severity_changes: Vec<AnomalySeverityChange>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnomalySeverityChange {
+    pub kind: String,
+    pub severity_a: Option<Severity>,
+    pub severity_b: Option<Severity>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DivergencePoint {
+    pub kind: DivergenceKind,
+    pub timestamp_a: Option<u64>,
+    pub timestamp_b: Option<u64>,
+    pub description: String,
+    pub frame_index_a: Option<usize>,
+    pub frame_index_b: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum DivergenceKind {
+    MissingFrame,
+    PayloadMismatch,
+    DidValueMismatch,
+    DidMissing,
+    TimingViolation,
+    AnomalyKind,
+    SequenceGap,
+    SessionDifference,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossEcuLink {
+    pub ecu_a: String,
+    pub ecu_b: String,
+    pub correlation_type: CrossEcuCorrelationType,
+    pub timestamp: u64,
+    pub description: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum CrossEcuCorrelationType {
+    SharedAnomaly,
+    GatewayRouting,
+    TemporalProximity,
+    CommonCause,
+    FailurePropagation,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffReport {
+    pub trace_a_summary: TraceSummary,
+    pub trace_b_summary: TraceSummary,
+    pub frame_diff: FrameDiff,
+    pub did_diff: DidDiff,
+    pub timing_diff: TimingDiff,
+    pub anomaly_diff: AnomalyDiff,
+    pub first_divergence: Option<DivergencePoint>,
+    pub all_divergences: Vec<DivergencePoint>,
+    pub cross_ecu_links: Vec<CrossEcuLink>,
+    pub summary: DiffSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffSummary {
+    pub identical: bool,
+    pub total_differences: usize,
+    pub critical_differences: usize,
+    pub trace_a_path: Option<String>,
+    pub trace_b_path: Option<String>,
+    pub compared_at: String,
+}
+
+// ========================================================================
+// Phase 5: Root Cause Analysis (RCA) Engine
+// ========================================================================
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum RcaEvidenceType {
+    Anomaly,
+    Divergence,
+    TimingIssue,
+    DidValueMismatch,
+    MissingDid,
+    SessionChange,
+    DownloadFailure,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RcaEvidence {
+    pub id: String,
+    pub r#type: RcaEvidenceType,
+    pub timestamp_us: Option<u64>,
+    pub description: String,
+    pub severity: Option<Severity>,
+    pub ecu: Option<String>,
+    pub did: Option<u16>,
+    pub service: Option<String>,
+    pub frame_index: Option<usize>,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CausalLink {
+    pub from_id: String,
+    pub to_id: String,
+    pub link_type: CausalLinkType,
+    pub description: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub enum CausalLinkType {
+    Causes,
+    CorrelatesWith,
+    Precedes,
+    SameEcu,
+    SameDid,
+    SameService,
+    TemporalProximity,
+    CascadingFailure,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CausalChain {
+    pub id: String,
+    pub root_cause_id: String,
+    pub symptom_id: String,
+    pub links: Vec<CausalLink>,
+    pub total_confidence: f32,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RootCause {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub r#type: RcaEvidenceType,
+    pub confidence: f32,
+    pub timestamp_us: Option<u64>,
+    pub ecu: Option<String>,
+    pub did: Option<u16>,
+    pub service: Option<String>,
+    pub evidence_ids: Vec<String>,
+    pub chains: Vec<String>,
+    pub suggested_fix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RcaReport {
+    pub trace_path: Option<String>,
+    pub compared_trace_path: Option<String>,
+    pub generated_at: String,
+    pub evidence: Vec<RcaEvidence>,
+    pub root_causes: Vec<RootCause>,
+    pub causal_chains: Vec<CausalChain>,
+    pub summary: RcaSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RcaSummary {
+    pub total_evidence: usize,
+    pub total_root_causes: usize,
+    pub total_causal_chains: usize,
+    pub critical_root_causes: usize,
+    pub top_root_cause: Option<String>,
 }
 
 struct DlState {
@@ -1577,6 +1843,950 @@ pub fn analyze(
         dtcs,
         can_traffic,
         j1939_dtcs,
+    }
+}
+
+/// Compares two analysis reports and produces a diff report.
+pub fn compare_reports(
+    report_a: &AnalysisReport,
+    report_b: &AnalysisReport,
+    path_a: Option<&str>,
+    path_b: Option<&str>,
+) -> DiffReport {
+    use std::collections::HashMap;
+    
+    // Frame diff
+    let frame_diff = compare_frames(report_a, report_b);
+    
+    // DID diff
+    let did_diff = compare_dids(report_a, report_b);
+    
+    // Timing diff
+    let timing_diff = compare_timing(report_a, report_b);
+    
+    // Anomaly diff
+    let anomaly_diff = compare_anomalies(report_a, report_b);
+    
+    // Find divergences
+    let all_divergences = find_divergences(report_a, report_b, &frame_diff, &did_diff, &timing_diff, &anomaly_diff);
+    let first_divergence = all_divergences.first().cloned();
+    
+    // Cross-ECU correlation
+    let cross_ecu_links = find_cross_ecu_links(report_a, report_b);
+    
+    // Summary
+    let total_differences = frame_diff.a_only + frame_diff.b_only 
+        + frame_diff.payload_mismatches.len()
+        + did_diff.dids_only_in_a.len() + did_diff.dids_only_in_b.len()
+        + did_diff.value_mismatches.len() + did_diff.timing_mismatches.len()
+        + timing_diff.slowest_exchanges_diff.len()
+        + anomaly_diff.only_in_a.len() + anomaly_diff.only_in_b.len()
+        + anomaly_diff.severity_changes.len();
+    
+    let critical_differences = frame_diff.payload_mismatches.len()
+        + did_diff.value_mismatches.len()
+        + did_diff.dids_only_in_a.len() + did_diff.dids_only_in_b.len()
+        + timing_diff.slowest_exchanges_diff.iter().filter(|d| d.delta_diff_us.abs() > 1_000_000).count()
+        + anomaly_diff.severity_changes.iter().filter(|s| 
+            matches!(s.severity_a, Some(Severity::Error)) || matches!(s.severity_b, Some(Severity::Error))
+        ).count();
+    
+    let summary = DiffSummary {
+        identical: total_differences == 0,
+        total_differences,
+        critical_differences,
+        trace_a_path: path_a.map(|s| s.to_string()),
+        trace_b_path: path_b.map(|s| s.to_string()),
+        compared_at: chrono::Utc::now().to_rfc3339(),
+    };
+    
+    DiffReport {
+        trace_a_summary: report_a.summary.clone(),
+        trace_b_summary: report_b.summary.clone(),
+        frame_diff,
+        did_diff,
+        timing_diff,
+        anomaly_diff,
+        first_divergence,
+        all_divergences,
+        cross_ecu_links,
+        summary,
+    }
+}
+
+fn compare_frames(report_a: &AnalysisReport, report_b: &AnalysisReport) -> FrameDiff {
+    let frames_a = report_a.summary.frames;
+    let frames_b = report_b.summary.frames;
+    // Note: We don't have access to raw frames in AnalysisReport
+    // This is a placeholder - real implementation would need access to parsed frames
+    FrameDiff {
+        total_a: frames_a,
+        total_b: frames_b,
+        common: frames_a.min(frames_b),
+        a_only: frames_a.saturating_sub(frames_b),
+        b_only: frames_b.saturating_sub(frames_a),
+        payload_mismatches: Vec::new(),
+    }
+}
+
+fn compare_dids(report_a: &AnalysisReport, report_b: &AnalysisReport) -> DidDiff {
+    use std::collections::HashMap;
+    
+    let mut dids_a: HashMap<u16, Vec<&crate::uds::history::DidOccurrence>> = HashMap::new();
+    let mut dids_b: HashMap<u16, Vec<&crate::uds::history::DidOccurrence>> = HashMap::new();
+    
+    for occ in &report_a.did_history {
+        for did_str in &occ.dids {
+            if let Ok(did) = u16::from_str_radix(did_str.trim_start_matches("0x"), 16) {
+                dids_a.entry(did).or_default().push(occ);
+            }
+        }
+    }
+    
+    for occ in &report_b.did_history {
+        for did_str in &occ.dids {
+            if let Ok(did) = u16::from_str_radix(did_str.trim_start_matches("0x"), 16) {
+                dids_b.entry(did).or_default().push(occ);
+            }
+        }
+    }
+    
+    let mut common_dids = Vec::new();
+    let mut dids_only_in_a = Vec::new();
+    let mut dids_only_in_b = Vec::new();
+    let mut value_mismatches = Vec::new();
+    let mut timing_mismatches = Vec::new();
+    
+    let all_dids: std::collections::HashSet<u16> = dids_a.keys().chain(dids_b.keys()).copied().collect();
+    
+    for did in all_dids {
+        let in_a = dids_a.contains_key(&did);
+        let in_b = dids_b.contains_key(&did);
+        
+        match (in_a, in_b) {
+            (true, true) => common_dids.push(did),
+            (true, false) => dids_only_in_a.push(did),
+            (false, true) => dids_only_in_b.push(did),
+            _ => {}
+        }
+        
+        // Compare values for common DIDs
+        if in_a && in_b {
+            let occs_a = &dids_a[&did];
+            let occs_b = &dids_b[&did];
+            let max_len = occs_a.len().max(occs_b.len());
+            
+            for i in 0..max_len {
+                let val_a = occs_a.get(i).and_then(|o| o.interpretation.clone().or(o.value_hex.clone()));
+                let val_b = occs_b.get(i).and_then(|o| o.interpretation.clone().or(o.value_hex.clone()));
+                let raw_a = occs_a.get(i).and_then(|o| o.value_hex.clone());
+                let raw_b = occs_b.get(i).and_then(|o| o.value_hex.clone());
+                
+                if val_a != val_b {
+                    value_mismatches.push(DidValueMismatch {
+                        did,
+                        occurrence_index: i,
+                        value_a: val_a,
+                        value_b: val_b,
+                        raw_a,
+                        raw_b,
+                    });
+                }
+                
+                // Timing comparison
+                let req_time_a = occs_a.get(i).and_then(|o| o.request.as_ref().map(|r| r.timestamp_us));
+                let req_time_b = occs_b.get(i).and_then(|o| o.request.as_ref().map(|r| r.timestamp_us));
+                let resp_time_a = occs_a.get(i).and_then(|o| o.response.as_ref().map(|r| r.timestamp_us));
+                let resp_time_b = occs_b.get(i).and_then(|o| o.response.as_ref().map(|r| r.timestamp_us));
+                
+                let delta_a = req_time_a.zip(resp_time_a).map(|(r, s)| s.saturating_sub(r));
+                let delta_b = req_time_b.zip(resp_time_b).map(|(r, s)| s.saturating_sub(r));
+                
+                if delta_a != delta_b {
+                    let diff = delta_a.unwrap_or(0) as i64 - delta_b.unwrap_or(0) as i64;
+                    if diff.abs() > 1000 { // > 1ms difference
+                        timing_mismatches.push(DidTimingMismatch {
+                            did,
+                            occurrence_index: i,
+                            req_time_a,
+                            req_time_b,
+                            resp_time_a,
+                            resp_time_b,
+                            delta_a,
+                            delta_b,
+                            delta_diff_us: diff,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    
+    DidDiff {
+        total_reads_a: report_a.did_history.len(),
+        total_reads_b: report_b.did_history.len(),
+        common_dids,
+        dids_only_in_a,
+        dids_only_in_b,
+        value_mismatches,
+        timing_mismatches,
+    }
+}
+
+fn compare_timing(report_a: &AnalysisReport, report_b: &AnalysisReport) -> TimingDiff {
+    let t_a = &report_a.timing;
+    let t_b = &report_b.timing;
+    
+    let mut slowest_diff = Vec::new();
+    
+    let max_len = t_a.slowest.len().max(t_b.slowest.len());
+    for i in 0..max_len {
+        let (service_a, delta_a, ts_a) = t_a.slowest.get(i).map(|s| (s.service.clone(), Some(s.delta_us), Some(s.timestamp_us))).unwrap_or_default();
+        let (service_b, delta_b, ts_b) = t_b.slowest.get(i).map(|s| (s.service.clone(), Some(s.delta_us), Some(s.timestamp_us))).unwrap_or_default();
+        
+        if service_a == service_b {
+            let diff = delta_a.unwrap_or(0) as i64 - delta_b.unwrap_or(0) as i64;
+            if diff.abs() > 100_000 { // > 100ms difference
+                slowest_diff.push(SlowExchangeDiff {
+                    service: service_a,
+                    timestamp_a: ts_a,
+                    timestamp_b: ts_b,
+                    delta_a,
+                    delta_b,
+                    delta_diff_us: diff,
+                });
+            }
+        }
+    }
+    
+    TimingDiff {
+        p2_violations_a: t_a.p2_violations,
+        p2_violations_b: t_b.p2_violations,
+        p2_star_violations_a: t_a.p2_star_violations,
+        p2_star_violations_b: t_b.p2_star_violations,
+        implausibly_fast_a: t_a.implausibly_fast,
+        implausibly_fast_b: t_b.implausibly_fast,
+        slowest_exchanges_diff: slowest_diff,
+    }
+}
+
+fn compare_anomalies(report_a: &AnalysisReport, report_b: &AnalysisReport) -> AnomalyDiff {
+    use std::collections::HashMap;
+    
+    let mut kinds_a: HashMap<String, Severity> = HashMap::new();
+    let mut kinds_b: HashMap<String, Severity> = HashMap::new();
+    
+    for a in &report_a.anomalies {
+        kinds_a.insert(a.kind.clone(), a.severity.clone());
+    }
+    for a in &report_b.anomalies {
+        kinds_b.insert(a.kind.clone(), a.severity.clone());
+    }
+    
+    let all_kinds: std::collections::HashSet<String> = kinds_a.keys().chain(kinds_b.keys()).cloned().collect();
+    
+    let mut common_kinds = Vec::new();
+    let mut only_in_a = Vec::new();
+    let mut only_in_b = Vec::new();
+    let mut severity_changes = Vec::new();
+    
+    for kind in all_kinds {
+        let sev_a = kinds_a.get(&kind).cloned();
+        let sev_b = kinds_b.get(&kind).cloned();
+        
+        match (sev_a, sev_b) {
+            (Some(sa), Some(sb)) => {
+                common_kinds.push(kind.clone());
+                if sa != sb {
+                    severity_changes.push(AnomalySeverityChange {
+                        kind: kind.clone(),
+                        severity_a: Some(sa),
+                        severity_b: Some(sb),
+                    });
+                }
+            }
+            (Some(sa), None) => {
+                only_in_a.push(kind.clone());
+                severity_changes.push(AnomalySeverityChange {
+                    kind: kind.clone(),
+                    severity_a: Some(sa),
+                    severity_b: None,
+                });
+            }
+            (None, Some(sb)) => {
+                only_in_b.push(kind.clone());
+                severity_changes.push(AnomalySeverityChange {
+                    kind: kind.clone(),
+                    severity_a: None,
+                    severity_b: Some(sb),
+                });
+            }
+            _ => {}
+        }
+    }
+    
+    AnomalyDiff {
+        total_a: report_a.anomalies.len(),
+        total_b: report_b.anomalies.len(),
+        common_kinds,
+        only_in_a,
+        only_in_b,
+        severity_changes,
+    }
+}
+
+fn find_divergences(
+    report_a: &AnalysisReport,
+    report_b: &AnalysisReport,
+    frame_diff: &FrameDiff,
+    did_diff: &DidDiff,
+    timing_diff: &TimingDiff,
+    anomaly_diff: &AnomalyDiff,
+) -> Vec<DivergencePoint> {
+    let mut divergences = Vec::new();
+    
+    // Frame-level divergences
+    for mismatch in &frame_diff.payload_mismatches {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::PayloadMismatch,
+            timestamp_a: mismatch.timestamp_a,
+            timestamp_b: mismatch.timestamp_b,
+            description: format!("Frame payload mismatch at CAN ID 0x{:08X}", mismatch.can_id),
+            frame_index_a: Some(mismatch.index),
+            frame_index_b: Some(mismatch.index),
+        });
+    }
+    
+    // DID-level divergences
+    for did in &did_diff.dids_only_in_a {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::DidMissing,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("DID 0x{:04X} present in trace A but missing in trace B", did),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    for did in &did_diff.dids_only_in_b {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::DidMissing,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("DID 0x{:04X} present in trace B but missing in trace A", did),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    
+    for mismatch in &did_diff.value_mismatches {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::DidValueMismatch,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("DID 0x{:04X} value mismatch (occurrence {}): A={:?} vs B={:?}", 
+                mismatch.did, mismatch.occurrence_index, mismatch.value_a, mismatch.value_b),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    
+    for mismatch in &did_diff.timing_mismatches {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::TimingViolation,
+            timestamp_a: mismatch.req_time_a,
+            timestamp_b: mismatch.req_time_b,
+            description: format!("DID 0x{:04X} timing mismatch (occurrence {}): ΔA={:?} ΔB={:?} diff={}µs",
+                mismatch.did, mismatch.occurrence_index, mismatch.delta_a, mismatch.delta_b, mismatch.delta_diff_us),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    
+    // Timing divergences
+    for diff in &timing_diff.slowest_exchanges_diff {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::TimingViolation,
+            timestamp_a: diff.timestamp_a,
+            timestamp_b: diff.timestamp_b,
+            description: format!("Slow exchange timing diff for {}: ΔA={:?} ΔB={:?} diff={}µs",
+                diff.service, diff.delta_a, diff.delta_b, diff.delta_diff_us),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    
+    // Anomaly divergences
+    for kind in &anomaly_diff.only_in_a {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::AnomalyKind,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("Anomaly '{}' only in trace A", kind),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    for kind in &anomaly_diff.only_in_b {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::AnomalyKind,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("Anomaly '{}' only in trace B", kind),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    for change in &anomaly_diff.severity_changes {
+        divergences.push(DivergencePoint {
+            kind: DivergenceKind::AnomalyKind,
+            timestamp_a: None,
+            timestamp_b: None,
+            description: format!("Anomaly '{}' severity changed: {:?} -> {:?}", 
+                change.kind, change.severity_a, change.severity_b),
+            frame_index_a: None,
+            frame_index_b: None,
+        });
+    }
+    
+    // Sort by timestamp (earliest first)
+    divergences.sort_by(|a, b| {
+        let ts_a = a.timestamp_a.unwrap_or(u64::MAX);
+        let ts_b = b.timestamp_a.unwrap_or(u64::MAX);
+        ts_a.cmp(&ts_b)
+    });
+    
+    divergences
+}
+
+fn find_cross_ecu_links(report_a: &AnalysisReport, report_b: &AnalysisReport) -> Vec<CrossEcuLink> {
+    let mut links = Vec::new();
+    
+    // Check for shared anomaly types across ECUs
+    let mut anomaly_by_ecu_a: std::collections::HashMap<String, Vec<&crate::analysis::Anomaly>> = std::collections::HashMap::new();
+    let mut anomaly_by_ecu_b: std::collections::HashMap<String, Vec<&crate::analysis::Anomaly>> = std::collections::HashMap::new();
+    
+    // Group anomalies by ECU (simplified - using CAN ID prefix)
+    for a in &report_a.anomalies {
+        let ecu = a.frame_seq.map(|f| format!("ECU_{}", f / 1000)).unwrap_or_else(|| "Unknown".to_string());
+        anomaly_by_ecu_a.entry(ecu).or_default().push(a);
+    }
+    for a in &report_b.anomalies {
+        let ecu = a.frame_seq.map(|f| format!("ECU_{}", f / 1000)).unwrap_or_else(|| "Unknown".to_string());
+        anomaly_by_ecu_b.entry(ecu).or_default().push(a);
+    }
+    
+    // Look for shared anomaly types between ECUs
+    for (ecu_a, anomalies_a) in &anomaly_by_ecu_a {
+        for (ecu_b, anomalies_b) in &anomaly_by_ecu_b {
+            if ecu_a == ecu_b { continue; }
+            
+            let kinds_a: std::collections::HashSet<String> = anomalies_a.iter().map(|a| a.kind.clone()).collect();
+            let kinds_b: std::collections::HashSet<String> = anomalies_b.iter().map(|a| a.kind.clone()).collect();
+            
+            let shared: Vec<String> = kinds_a.intersection(&kinds_b).cloned().collect();
+            if !shared.is_empty() {
+                links.push(CrossEcuLink {
+                    ecu_a: ecu_a.clone(),
+                    ecu_b: ecu_b.clone(),
+                    correlation_type: CrossEcuCorrelationType::SharedAnomaly,
+                    timestamp: anomalies_a.first().map(|a| a.timestamp_us.unwrap_or(0)).unwrap_or(0),
+                    description: format!("Shared anomalies: {}", shared.join(", ")),
+                    confidence: 0.7,
+                });
+            }
+        }
+    }
+    
+    // Gateway routing correlation
+    if !report_a.can_traffic.is_empty() && !report_b.can_traffic.is_empty() {
+        let gws_a: Vec<_> = report_a.can_traffic.iter().filter(|c| c.is_diagnostic).collect();
+        let gws_b: Vec<_> = report_b.can_traffic.iter().filter(|c| c.is_diagnostic).collect();
+        
+        if gws_a.len() != gws_b.len() {
+            links.push(CrossEcuLink {
+                ecu_a: "Gateway".to_string(),
+                ecu_b: "Gateway".to_string(),
+                correlation_type: CrossEcuCorrelationType::GatewayRouting,
+                timestamp: 0,
+                description: format!("Different number of diagnostic CAN IDs: A={} vs B={}", gws_a.len(), gws_b.len()),
+                confidence: 0.8,
+            });
+        }
+    }
+    
+    // Temporal proximity - anomalies at similar times
+    let all_anomalies_a: Vec<_> = report_a.anomalies.iter().filter_map(|a| a.timestamp_us.map(|ts| (ts, a))).collect();
+    let all_anomalies_b: Vec<_> = report_b.anomalies.iter().filter_map(|a| a.timestamp_us.map(|ts| (ts, a))).collect();
+    
+    for (ts_a, a) in &all_anomalies_a {
+        for (ts_b, b) in &all_anomalies_b {
+            if (ts_a.max(ts_b) - ts_a.min(ts_b)) < 100_000 && a.kind == b.kind { // Within 100ms
+                links.push(CrossEcuLink {
+                    ecu_a: "Trace A".to_string(),
+                    ecu_b: "Trace B".to_string(),
+                    correlation_type: CrossEcuCorrelationType::TemporalProximity,
+                    timestamp: *ts_a,
+                    description: format!("Simultaneous anomaly '{}' in both traces", a.kind),
+                    confidence: 0.6,
+                });
+            }
+        }
+    }
+    
+    links
+}
+
+/// Generates a Root Cause Analysis report from a single trace or a diff comparison.
+/// Correlates anomalies, divergences, timing issues, and DID mismatches to identify
+/// probable root causes and build causal chains.
+pub fn generate_rca_report(
+    report: &AnalysisReport,
+    diff: Option<&DiffReport>,
+    trace_path: Option<&str>,
+    compared_trace_path: Option<&str>,
+) -> RcaReport {
+    let mut evidence: Vec<RcaEvidence> = Vec::new();
+    let mut id_counter: usize = 0;
+
+    fn next_id(counter: &mut usize) -> String {
+        *counter += 1;
+        format!("E{}", counter)
+    }
+
+    // Collect evidence from anomalies
+    for a in &report.anomalies {
+        let rca_type = match a.kind.as_str() {
+            "no_response" => RcaEvidenceType::Anomaly,
+            "sequence_gap" => RcaEvidenceType::Anomaly,
+            "frozen_payload" => RcaEvidenceType::Anomaly,
+            "p2_violation" => RcaEvidenceType::TimingIssue,
+            "p2_star_violation" => RcaEvidenceType::TimingIssue,
+            "implausibly_fast" => RcaEvidenceType::TimingIssue,
+            "unsolicited_response" => RcaEvidenceType::Anomaly,
+            "alarming_nrc" => RcaEvidenceType::Anomaly,
+            "download_open" => RcaEvidenceType::DownloadFailure,
+            "block_counter_break" => RcaEvidenceType::Anomaly,
+            _ => RcaEvidenceType::Anomaly,
+        };
+        evidence.push(RcaEvidence {
+            id: next_id(&mut id_counter),
+            r#type: rca_type,
+            timestamp_us: a.timestamp_us,
+            description: a.message.clone(),
+            severity: Some(a.severity.clone()),
+            ecu: None,
+            did: None,
+            service: None,
+            frame_index: a.frame_seq.map(|s| s as usize),
+            confidence: match a.severity {
+                Severity::Error => 0.8,
+                Severity::Warning => 0.5,
+                Severity::Info => 0.3,
+            },
+        });
+    }
+
+    // Collect evidence from diff (if available)
+    if let Some(d) = diff {
+        // DID value mismatches
+        for m in &d.did_diff.value_mismatches {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::DidValueMismatch,
+                timestamp_us: None,
+                description: format!("DID 0x{:04X} value mismatch: A={:?} vs B={:?}", m.did, m.value_a, m.value_b),
+                severity: Some(Severity::Warning),
+                ecu: None,
+                did: Some(m.did),
+                service: None,
+                frame_index: None,
+                confidence: 0.6,
+            });
+        }
+
+        // Missing DIDs
+        for did in &d.did_diff.dids_only_in_b {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::MissingDid,
+                timestamp_us: None,
+                description: format!("DID 0x{:04X} only in compared trace (missing from baseline)", did),
+                severity: Some(Severity::Info),
+                ecu: None,
+                did: Some(*did),
+                service: None,
+                frame_index: None,
+                confidence: 0.4,
+            });
+        }
+
+        // Timing mismatches
+        for m in &d.did_diff.timing_mismatches {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::TimingIssue,
+                timestamp_us: m.req_time_a,
+                description: format!("DID 0x{:04X} timing diff: ΔA={:?} ΔB={:?} diff={}µs", m.did, m.delta_a, m.delta_b, m.delta_diff_us),
+                severity: Some(Severity::Warning),
+                ecu: None,
+                did: Some(m.did),
+                service: None,
+                frame_index: None,
+                confidence: 0.5,
+            });
+        }
+
+        // Slow exchanges
+        for s in &d.timing_diff.slowest_exchanges_diff {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::TimingIssue,
+                timestamp_us: s.timestamp_a,
+                description: format!("Slow exchange '{}' timing diff: {}µs", s.service, s.delta_diff_us),
+                severity: if s.delta_diff_us.abs() > 1_000_000 { Some(Severity::Error) } else { Some(Severity::Warning) },
+                ecu: None,
+                did: None,
+                service: Some(s.service.clone()),
+                frame_index: None,
+                confidence: 0.6,
+            });
+        }
+
+        // P2 violations
+        if d.timing_diff.p2_violations_b > d.timing_diff.p2_violations_a {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::TimingIssue,
+                timestamp_us: None,
+                description: format!("P2 violations increased: A={} B={}", d.timing_diff.p2_violations_a, d.timing_diff.p2_violations_b),
+                severity: Some(Severity::Warning),
+                ecu: None,
+                did: None,
+                service: None,
+                frame_index: None,
+                confidence: 0.5,
+            });
+        }
+
+        // Anomaly differences
+        for kind in &d.anomaly_diff.only_in_b {
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: RcaEvidenceType::Anomaly,
+                timestamp_us: None,
+                description: format!("Anomaly '{}' only in compared trace", kind),
+                severity: Some(Severity::Warning),
+                ecu: None,
+                did: None,
+                service: None,
+                frame_index: None,
+                confidence: 0.5,
+            });
+        }
+
+        // Severity changes
+        for sc in &d.anomaly_diff.severity_changes {
+            if sc.severity_b == Some(Severity::Error) {
+                evidence.push(RcaEvidence {
+                    id: next_id(&mut id_counter),
+                    r#type: RcaEvidenceType::Anomaly,
+                    timestamp_us: None,
+                    description: format!("Anomaly '{}' severity escalated to Error in compared trace", sc.kind),
+                    severity: Some(Severity::Error),
+                    ecu: None,
+                    did: None,
+                    service: None,
+                    frame_index: None,
+                    confidence: 0.7,
+                });
+            }
+        }
+
+        // Divergences
+        for div in &d.all_divergences {
+            let rca_type = match div.kind {
+                DivergenceKind::PayloadMismatch => RcaEvidenceType::Divergence,
+                DivergenceKind::DidValueMismatch => RcaEvidenceType::DidValueMismatch,
+                DivergenceKind::DidMissing => RcaEvidenceType::MissingDid,
+                DivergenceKind::TimingViolation => RcaEvidenceType::TimingIssue,
+                DivergenceKind::AnomalyKind => RcaEvidenceType::Anomaly,
+                DivergenceKind::MissingFrame => RcaEvidenceType::Divergence,
+                DivergenceKind::SequenceGap => RcaEvidenceType::Anomaly,
+                DivergenceKind::SessionDifference => RcaEvidenceType::SessionChange,
+            };
+            evidence.push(RcaEvidence {
+                id: next_id(&mut id_counter),
+                r#type: rca_type,
+                timestamp_us: div.timestamp_a.or(div.timestamp_b),
+                description: div.description.clone(),
+                severity: Some(Severity::Warning),
+                ecu: None,
+                did: None,
+                service: None,
+                frame_index: div.frame_index_a,
+                confidence: 0.4,
+            });
+        }
+    }
+
+    // Build causal links between evidence items
+    let mut links: Vec<CausalLink> = Vec::new();
+    let mut link_counter: usize = 0;
+
+    fn next_link_id(counter: &mut usize) -> String {
+        *counter += 1;
+        format!("L{}", counter)
+    }
+
+    // Link evidence by temporal proximity (within 500ms)
+    for i in 0..evidence.len() {
+        for j in (i + 1)..evidence.len() {
+            let ts_i = evidence[i].timestamp_us;
+            let ts_j = evidence[j].timestamp_us;
+            match (ts_i, ts_j) {
+                (Some(ti), Some(tj)) => {
+                    let gap = ti.abs_diff(tj);
+                    if gap <= 500_000 { // 500ms
+                        links.push(CausalLink {
+                            from_id: evidence[i].id.clone(),
+                            to_id: evidence[j].id.clone(),
+                            link_type: CausalLinkType::TemporalProximity,
+                            description: format!("Events within {}ms of each other", gap / 1_000),
+                            confidence: 0.3,
+                        });
+                        link_counter += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Link evidence by same DID
+    for i in 0..evidence.len() {
+        for j in (i + 1)..evidence.len() {
+            match (&evidence[i].did, &evidence[j].did) {
+                (Some(di), Some(dj)) if di == dj => {
+                    links.push(CausalLink {
+                        from_id: evidence[i].id.clone(),
+                        to_id: evidence[j].id.clone(),
+                        link_type: CausalLinkType::SameDid,
+                        description: format!("Both related to DID 0x{:04X}", di),
+                        confidence: 0.7,
+                    });
+                    link_counter += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Link evidence by same service
+    for i in 0..evidence.len() {
+        for j in (i + 1)..evidence.len() {
+            match (&evidence[i].service, &evidence[j].service) {
+                (Some(si), Some(sj)) if si == sj => {
+                    links.push(CausalLink {
+                        from_id: evidence[i].id.clone(),
+                        to_id: evidence[j].id.clone(),
+                        link_type: CausalLinkType::SameService,
+                        description: format!("Both related to service '{}'", si),
+                        confidence: 0.6,
+                    });
+                    link_counter += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Link timing issues to anomalies they may cause (cascading)
+    for i in 0..evidence.len() {
+        for j in 0..evidence.len() {
+            if i == j { continue; }
+            let is_timing = matches!(evidence[i].r#type, RcaEvidenceType::TimingIssue);
+            let is_anomaly = matches!(evidence[j].r#type, RcaEvidenceType::Anomaly);
+            if is_timing && is_anomaly {
+                let ti = evidence[i].timestamp_us;
+                let ta = evidence[j].timestamp_us;
+                match (ti, ta) {
+                    (Some(ti_ts), Some(ta_ts)) if ta_ts >= ti_ts && ta_ts - ti_ts <= 2_000_000 => {
+                        links.push(CausalLink {
+                            from_id: evidence[i].id.clone(),
+                            to_id: evidence[j].id.clone(),
+                            link_type: CausalLinkType::CascadingFailure,
+                            description: "Timing issue may have caused subsequent anomaly".to_string(),
+                            confidence: 0.5,
+                        });
+                        link_counter += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Identify root causes: evidence items with no incoming causal links
+    let has_incoming: std::collections::HashSet<&str> = links.iter().map(|l| l.to_id.as_str()).collect();
+    let mut root_causes: Vec<RootCause> = Vec::new();
+    let mut cause_counter: usize = 0;
+
+    for e in &evidence {
+        if !has_incoming.contains(e.id.as_str()) {
+            cause_counter += 1;
+            let title = match e.r#type {
+                RcaEvidenceType::TimingIssue => format!("Timing Issue: {}", e.description.split(':').next().unwrap_or(&e.description)),
+                RcaEvidenceType::DidValueMismatch => format!("DID Value Mismatch: 0x{:04X}", e.did.unwrap_or(0)),
+                RcaEvidenceType::MissingDid => format!("Missing DID: 0x{:04X}", e.did.unwrap_or(0)),
+                RcaEvidenceType::DownloadFailure => "Download Session Failure".to_string(),
+                RcaEvidenceType::Anomaly => format!("Anomaly: {}", e.description.split(':').next().unwrap_or(&e.description)),
+                RcaEvidenceType::Divergence => format!("Divergence: {}", e.description.split(':').next().unwrap_or(&e.description)),
+                RcaEvidenceType::SessionChange => format!("Session Change: {}", e.description.split(':').next().unwrap_or(&e.description)),
+            };
+            let description = if e.description.len() > 120 {
+                format!("{}...", &e.description[..120])
+            } else {
+                e.description.clone()
+            };
+            root_causes.push(RootCause {
+                id: e.id.clone(),
+                title,
+                description,
+                r#type: e.r#type.clone(),
+                confidence: e.confidence,
+                timestamp_us: e.timestamp_us,
+                ecu: e.ecu.clone(),
+                did: e.did,
+                service: e.service.clone(),
+                evidence_ids: vec![e.id.clone()],
+                chains: Vec::new(),
+                suggested_fix: suggest_fix(&e.r#type, &e.description),
+            });
+        }
+    }
+
+    // Sort root causes by confidence descending
+    root_causes.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Build causal chains from root causes to symptoms
+    let mut causal_chains: Vec<CausalChain> = Vec::new();
+    let mut chain_counter: usize = 0;
+
+    for rc in &root_causes {
+        // Find all evidence reachable from this root cause
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: Vec<String> = vec![rc.id.clone()];
+        visited.insert(rc.id.clone());
+        let mut chain_links: Vec<CausalLink> = Vec::new();
+        let mut symptom_ids: Vec<String> = Vec::new();
+
+        while let Some(current) = queue.pop() {
+            for link in &links {
+                if link.from_id == current && !visited.contains(&link.to_id) {
+                    visited.insert(link.to_id.clone());
+                    queue.push(link.to_id.clone());
+                    chain_links.push(link.clone());
+                    // Check if this is a leaf (symptom - no outgoing links)
+                    let has_outgoing = links.iter().any(|l| l.from_id == link.to_id);
+                    if !has_outgoing {
+                        symptom_ids.push(link.to_id.clone());
+                    }
+                }
+            }
+        }
+
+        if !chain_links.is_empty() || !symptom_ids.is_empty() {
+            chain_counter += 1;
+            let total_confidence = if chain_links.is_empty() {
+                rc.confidence
+            } else {
+                chain_links.iter().map(|l| l.confidence).fold(rc.confidence, |a, b| a * b.min(1.0))
+            };
+            let description = format!("Root cause '{}' leads to {} symptom(s) through {} causal link(s)",
+                rc.title, symptom_ids.len(), chain_links.len());
+            causal_chains.push(CausalChain {
+                id: format!("C{}", chain_counter),
+                root_cause_id: rc.id.clone(),
+                symptom_id: symptom_ids.first().cloned().unwrap_or_default(),
+                links: chain_links,
+                total_confidence,
+                description,
+            });
+        }
+    }
+
+    // Update root causes with chain references
+    for rc in &mut root_causes {
+        rc.chains = causal_chains.iter()
+            .filter(|c| c.root_cause_id == rc.id)
+            .map(|c| c.id.clone())
+            .collect();
+    }
+
+    let critical_root_causes = root_causes.iter()
+        .filter(|rc| rc.confidence >= 0.7)
+        .count();
+
+    let top_root_cause = root_causes.first().map(|rc| rc.title.clone());
+
+    let summary = RcaSummary {
+        total_evidence: evidence.len(),
+        total_root_causes: root_causes.len(),
+        total_causal_chains: causal_chains.len(),
+        critical_root_causes,
+        top_root_cause,
+    };
+
+    RcaReport {
+        trace_path: trace_path.map(|s| s.to_string()),
+        compared_trace_path: compared_trace_path.map(|s| s.to_string()),
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        evidence,
+        root_causes,
+        causal_chains,
+        summary,
+    }
+}
+
+/// Suggests a fix based on the root cause type and description.
+fn suggest_fix(r#type: &RcaEvidenceType, description: &str) -> Option<String> {
+    match r#type {
+        RcaEvidenceType::TimingIssue => {
+            if description.contains("P2") {
+                Some("Check ECU processing time; consider increasing P2/P2* timeout or optimizing handler".to_string())
+            } else if description.contains("slow") {
+                Some("Investigate slow ECU response; check for bus congestion or ECU overload".to_string())
+            } else {
+                Some("Review timing configuration and ECU response times".to_string())
+            }
+        }
+        RcaEvidenceType::DidValueMismatch => {
+            Some("Compare ECU configuration between traces; check for differing calibration or software version".to_string())
+        }
+        RcaEvidenceType::MissingDid => {
+            Some("Verify DID is supported in compared trace ECU; check for disabled features or different ECU variant".to_string())
+        }
+        RcaEvidenceType::DownloadFailure => {
+            Some("Check download session integrity; verify block counter sequencing and transfer exit".to_string())
+        }
+        RcaEvidenceType::Anomaly => {
+            if description.contains("NRC") {
+                Some("Review negative response codes; check for access permissions or invalid requests".to_string())
+            } else if description.contains("frozen") {
+                Some("Check for ECU stuck in frozen payload state; verify communication interface".to_string())
+            } else if description.contains("no_response") {
+                Some("Verify ECU is powered and responding; check CAN bus connectivity".to_string())
+            } else {
+                Some("Investigate anomaly details and ECU logs".to_string())
+            }
+        }
+        RcaEvidenceType::Divergence => {
+            Some("Review trace differences at divergence point; check for configuration changes".to_string())
+        }
+        RcaEvidenceType::SessionChange => {
+            Some("Check session control transitions; verify diagnostic session management".to_string())
+        }
     }
 }
 

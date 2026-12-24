@@ -1,7 +1,34 @@
 use crate::App;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use trace_core::{format_timestamp_us, AnalysisReport};
+use trace_core::{format_timestamp_us, format_duration_us, AnalysisReport};
+
+fn service_type_name(req: &trace_core::UdsMessage) -> String {
+    match req.sid {
+        0x22 => "Read request".to_string(),
+        0x2E => "Write request".to_string(),
+        0x10 => "Session control".to_string(),
+        0x11 => "ECU reset".to_string(),
+        0x14 => "Clear DTC".to_string(),
+        0x19 => "Read DTC".to_string(),
+        0x27 => "Security access".to_string(),
+        0x28 => "Communication control".to_string(),
+        0x31 => "Routine control".to_string(),
+        0x34 => "Request download".to_string(),
+        0x36 => "Transfer data".to_string(),
+        0x37 => "Request transfer exit".to_string(),
+        0x3E => "Tester present".to_string(),
+        _ => format!("SID 0x{:02X}", req.sid),
+    }
+}
+
+fn response_payload_hex(resp: &trace_core::UdsMessage) -> String {
+    resp.tp.payload
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
     ui.horizontal(|ui| {
@@ -43,35 +70,52 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
         };
         ui.colored_label(egui::Color32::LIGHT_YELLOW, message);
     }
-    egui::ScrollArea::vertical()
-        .id_salt("did_vertical")
+
+    // Use vertical split: table on top, detail pane below
+    let available_height = ui.available_height().max(300.0);
+    let table_height = (available_height * 0.6).max(200.0);
+    let detail_height = (available_height * 0.4).min(available_height - table_height).max(100.0);
+
+    // Table section
+    ui.horizontal(|ui| {
+        ui.strong("DID History");
+    });
+    ui.separator();
+    egui::ScrollArea::both()
+        .id_salt("did_table_scroll")
+        .max_height(table_height)
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("did_horizontal")
-                .show(ui, |ui| {
-                    let height = ui.available_height().max(100.0);
-                    TableBuilder::new(ui)
-                        .id_salt("did_history")
-                        .striped(true)
-                        .max_scroll_height(height)
-                .column(Column::exact(45.0))
-                .column(Column::exact(130.0))
-                .column(Column::exact(160.0))
-                .column(Column::exact(110.0))
-                .column(Column::exact(110.0))
-                .column(Column::exact(130.0))
-                .column(Column::exact(230.0))
-                .column(Column::exact(260.0))
-                .header(22.0, |mut h| {
+            TableBuilder::new(ui)
+                .id_salt("did_history")
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(table_height - 40.0)
+                .column(Column::exact(45.0))    // #
+                .column(Column::exact(130.0))   // Request time
+                .column(Column::exact(130.0))   // Service type
+                .column(Column::exact(160.0))   // DID
+                .column(Column::exact(110.0))   // Request CAN ID
+                .column(Column::exact(110.0))   // Response CAN ID
+                .column(Column::exact(130.0))   // Response time
+                .column(Column::exact(90.0))    // Req-Resp time
+                .column(Column::exact(80.0))    // Resp bytes
+                .column(Column::exact(200.0))   // Result
+                .column(Column::initial(500.0).at_least(400.0))  // Value (Interpreted)
+                .column(Column::initial(800.0).at_least(600.0))  // Raw Response Bytes
+                .header(24.0, |mut h| {
                     for title in [
                         "#",
                         "Request time",
+                        "Service type",
                         "DID",
                         "Request CAN ID",
                         "Response CAN ID",
                         "Response time",
+                        "Δ (req→resp)",
+                        "Resp bytes",
                         "Result",
-                        "Value / raw bytes",
+                        "Value (Interpreted)",
+                        "Raw Response Bytes",
                     ] {
                         h.col(|ui| {
                             ui.strong(title);
@@ -79,7 +123,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                     }
                 })
                 .body(|body| {
-                    body.rows(22.0, rows.len(), |mut row| {
+                    body.rows(32.0, rows.len(), |mut row| {
                         let r = rows[row.index()];
                         row.col(|ui| {
                             if ui
@@ -92,33 +136,65 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                                 app.selected = Some(r.exchange_index);
                             }
                         });
-                        let req = r.request.as_ref();
-                        let resp = r.response.as_ref();
+                        
+                        let (service_type, req_resp_delta, resp_byte_count, raw_response_hex) = if let Some(a) = &app.analysis {
+                            if let Some(ex) = a.exchanges.get(r.exchange_index) {
+                                let req_msg = ex.request.as_ref();
+                                let resp_msg = ex.response.as_ref();
+                                
+                                let st = req_msg.map(|m| service_type_name(m)).unwrap_or_default();
+                                
+                                let delta = req_msg.as_ref().and_then(|req| {
+                                    resp_msg.as_ref().map(|resp| {
+                                        resp.tp.start.timestamp_us.saturating_sub(req.tp.start.timestamp_us)
+                                    })
+                                });
+                                
+                                let (byte_count, raw_hex) = resp_msg.map(|m| {
+                                    (m.tp.payload.len().to_string(), response_payload_hex(m))
+                                }).unwrap_or((String::new(), String::new()));
+                                
+                                (st, delta, byte_count, raw_hex)
+                            } else {
+                                (String::new(), None, String::new(), String::new())
+                            }
+                        } else {
+                            (String::new(), None, String::new(), String::new())
+                        };
+                        
                         for value in [
-                            req.map(|m| format_timestamp_us(m.timestamp_us))
-                                .unwrap_or_default(),
+                            r.request.as_ref().map(|m| format_timestamp_us(m.timestamp_us)).unwrap_or_default(),
+                            service_type,
                             r.dids.join(", "),
-                            req.map(|m| m.can_id.clone()).unwrap_or_default(),
-                            resp.map(|m| m.can_id.clone()).unwrap_or_default(),
-                            resp.map(|m| format_timestamp_us(m.timestamp_us))
-                                .unwrap_or_default(),
+                            r.request.as_ref().map(|m| m.can_id.clone()).unwrap_or_default(),
+                            r.response.as_ref().map(|m| m.can_id.clone()).unwrap_or_default(),
+                            r.response.as_ref().map(|m| format_timestamp_us(m.timestamp_us)).unwrap_or_default(),
+                            req_resp_delta.map(|d| format_duration_us(d)).unwrap_or_default(),
+                            resp_byte_count,
                             r.result.clone(),
-                            r.interpretation
-                                .clone()
-                                .or(r.value_hex.clone())
-                                .unwrap_or_default(),
+                            r.interpretation.clone().or(r.value_hex.clone()).unwrap_or_default(),
+                            raw_response_hex,
                         ] {
                             row.col(|ui| {
-                                ui.add(egui::Label::new(&value).truncate())
+                                ui.add(egui::Label::new(&value).wrap())
                                     .on_hover_text(&value);
                             });
                         }
                     });
                 });
-            });
         });
-    egui::ScrollArea::vertical()
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Detail (click a row above)");
+    });
+    ui.separator();
+
+    // Detail section - always visible with fixed height
+    egui::ScrollArea::both()
         .id_salt("did_detail")
+        .max_height(detail_height)
         .show(ui, |ui| {
             if let Some(r) = report
                 .did_history
@@ -132,11 +208,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                     r.response_order,
                     r.elapsed_us
                 ));
+                ui.separator();
                 if let Some(a) = &app.analysis {
                     if let Some(ex) = a.exchanges.get(r.exchange_index) {
                         crate::views::exchange_detail(ui, ex);
                     }
                 }
+            } else {
+                ui.weak("Select a row in the table above to see byte-level detail here.");
             }
         });
 }

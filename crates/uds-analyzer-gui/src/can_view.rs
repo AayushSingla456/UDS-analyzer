@@ -97,15 +97,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                     TableBuilder::new(ui)
                         .id_salt("can_traffic_table")
                         .striped(true)
+                        .resizable(true)
                         .max_scroll_height(table_height)
-                .column(Column::exact(110.0))
-                .column(Column::exact(330.0))
-                .column(Column::exact(80.0))
-                .column(Column::exact(90.0))
-                .column(Column::exact(90.0))
-                .column(Column::exact(85.0))
-                .column(Column::exact(260.0))
-                .column(Column::exact(75.0))
+                .column(Column::initial(140.0).at_least(110.0))
+                .column(Column::initial(400.0).at_least(330.0))
+                .column(Column::initial(100.0).at_least(80.0))
+                .column(Column::initial(120.0).at_least(90.0))
+                .column(Column::initial(120.0).at_least(90.0))
+                .column(Column::initial(110.0).at_least(85.0))
+                .column(Column::initial(300.0).at_least(260.0))
+                .column(Column::initial(100.0).at_least(75.0))
                 .header(22.0, |mut header| {
                     for title in [
                         "CAN ID",
@@ -138,7 +139,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                         });
                         row.col(|ui| {
                             let text = kind_label(c);
-                            ui.add(egui::Label::new(&text).truncate())
+                            ui.add(egui::Label::new(&text))
                                 .on_hover_text(&text);
                         });
                         row.col(|ui| {
@@ -169,7 +170,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                             };
                             ui.add(
                                 egui::Label::new(egui::RichText::new(&payload).monospace())
-                                    .truncate(),
+                                    .wrap(),
                             )
                             .on_hover_text(&payload);
                         });

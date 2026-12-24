@@ -248,15 +248,17 @@ pub fn overview(ui: &mut egui::Ui, report: &AnalysisReport) {
 
 fn download_table(ui: &mut egui::Ui, report: &AnalysisReport) {
     TableBuilder::new(ui)
-        .column(Column::exact(30.0))
-        .column(Column::exact(110.0))
-        .column(Column::exact(90.0))
-        .column(Column::exact(70.0))
-        .column(Column::exact(100.0))
-        .column(Column::exact(90.0))
-        .column(Column::exact(90.0))
-        .column(Column::exact(90.0))
-        .column(Column::remainder())
+        .striped(true)
+        .resizable(true)
+        .column(Column::initial(40.0).at_least(30.0))
+        .column(Column::initial(150.0).at_least(110.0))
+        .column(Column::initial(120.0).at_least(90.0))
+        .column(Column::initial(100.0).at_least(70.0))
+        .column(Column::initial(130.0).at_least(100.0))
+        .column(Column::initial(120.0).at_least(90.0))
+        .column(Column::initial(120.0).at_least(90.0))
+        .column(Column::initial(120.0).at_least(90.0))
+        .column(Column::initial(300.0).at_least(200.0))
         .header(20.0, |mut header| {
             for title in [
                 "#",
@@ -383,83 +385,112 @@ pub fn messages(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
 
     let row_h = 18.0;
 
-    let table = TableBuilder::new(ui)
-        .id_salt("exchange_table")
-        .column(Column::exact(52.0))
-        .column(Column::exact(128.0))
-        .column(Column::exact(200.0))
-        .column(Column::exact(250.0))
-        .column(Column::exact(330.0))
-        .column(Column::exact(86.0))
-        .header(20.0, |mut header| {
-            for title in ["#", "Time", "Service", "Request", "Response", "Δ"] {
-                header.col(|ui| {
-                    ui.strong(title);
-                });
-            }
-        })
-        .body(|body| {
-            body.rows(row_h, filtered.len(), |mut row| {
-                let ex_idx = filtered[row.index()];
-                let ex = &analysis.exchanges[ex_idx];
-                let is_selected = selected == Some(ex_idx);
+    // Use vertical split: table on top, detail pane below
+    let available_height = ui.available_height().max(300.0);
+    let table_height = (available_height * 0.6).max(200.0);
+    let detail_height = (available_height * 0.4).min(available_height - table_height).max(100.0);
 
-                row.col(|ui| {
-                    let label = ui.selectable_label(is_selected, format!("#{ex_idx}"));
-                    if label.clicked() {
-                        selected = Some(ex_idx);
-                    }
-                });
-                row.col(|ui| {
-                    if let Some(req) = &ex.request {
-                        ui.monospace(format_timestamp_us(req.start_us()));
-                    }
-                });
-                row.col(|ui| {
-                    if let Some(req) = &ex.request {
-                        ui.monospace(trace_core::uds::tables::describe_sid(req.sid));
-                    } else if let Some(resp) = &ex.response {
-                        ui.monospace(format!("<unsolicited {}>", resp.service_name()));
-                    }
-                });
-                row.col(|ui| {
-                    if let Some(req) = &ex.request {
-                        ui.monospace(display::one_line_short(req, 12));
-                    }
-                });
-                row.col(|ui| match &ex.response {
-                    Some(resp) => {
-                        let negative = resp.kind == MessageKind::NegativeResponse;
-                        let text = display::one_line_short(resp, 12);
-                        if negative {
-                            ui.colored_label(egui::Color32::LIGHT_RED, text);
-                        } else {
-                            ui.monospace(text);
-                        }
-                    }
-                    None => {
-                        if ex.expects_response {
-                            ui.colored_label(egui::Color32::LIGHT_RED, "NO RESPONSE");
-                        } else {
-                            ui.label("—");
-                        }
-                    }
-                });
-                row.col(|ui| {
-                    if let Some(delta) = ex.final_response_delta_us() {
-                        ui.monospace(format_duration_us(delta));
-                    }
-                });
-            });
-        });
-    let _ = table;
-
-    app.selected = selected;
-
-    // detail pane
+    // Table section
+    ui.horizontal(|ui| {
+        ui.strong("Exchanges");
+    });
     ui.separator();
-    egui::ScrollArea::vertical()
-        .id_salt("detail")
+    egui::ScrollArea::both()
+        .id_salt("exchange_table_scroll")
+        .max_height(table_height)
+        .show(ui, |ui| {
+            TableBuilder::new(ui)
+                .id_salt("exchange_table")
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(table_height - 40.0)
+                .column(Column::initial(60.0).at_least(50.0))
+                .column(Column::initial(150.0).at_least(120.0))
+                .column(Column::initial(250.0).at_least(200.0))
+                .column(Column::initial(400.0).at_least(300.0))
+                .column(Column::initial(500.0).at_least(400.0))
+                .column(Column::initial(100.0).at_least(80.0))
+                .header(20.0, |mut header| {
+                    for title in ["#", "Time", "Service", "Request", "Response", "Δ"] {
+                        header.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(row_h, filtered.len(), |mut row| {
+                        let ex_idx = filtered[row.index()];
+                        let ex = &analysis.exchanges[ex_idx];
+                        let is_selected = selected == Some(ex_idx);
+
+                        row.col(|ui| {
+                            let label = ui.selectable_label(is_selected, format!("#{ex_idx}"));
+                            if label.clicked() {
+                                selected = Some(ex_idx);
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(req) = &ex.request {
+                                ui.monospace(format_timestamp_us(req.start_us()));
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(req) = &ex.request {
+                                ui.monospace(trace_core::uds::tables::describe_sid(req.sid));
+                            } else if let Some(resp) = &ex.response {
+                                ui.monospace(format!("<unsolicited {}>", resp.service_name()));
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(req) = &ex.request {
+                                let full_text = display::one_line(req);
+                                let hover_text = full_text.clone();
+                                ui.add(egui::Label::new(egui::RichText::new(full_text)))
+                                    .on_hover_text(&hover_text);
+                            }
+                        });
+                        row.col(|ui| match &ex.response {
+                            Some(resp) => {
+                                let negative = resp.kind == MessageKind::NegativeResponse;
+                                let full_text = display::one_line(resp);
+                                let hover_text = full_text.clone();
+                                if negative {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(full_text).color(egui::Color32::LIGHT_RED))
+                                    ).on_hover_text(&hover_text);
+                                } else {
+                                    ui.add(egui::Label::new(egui::RichText::new(full_text)))
+                                        .on_hover_text(&hover_text);
+                                }
+                            }
+                            None => {
+                                if ex.expects_response {
+                                    ui.colored_label(egui::Color32::LIGHT_RED, "NO RESPONSE");
+                                } else {
+                                    ui.label("—");
+                                }
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(delta) = ex.final_response_delta_us() {
+                                ui.monospace(format_duration_us(delta));
+                            }
+                        });
+                    });
+                });
+        });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Detail (click a row above)");
+    });
+    ui.separator();
+
+    // Detail section
+    egui::ScrollArea::both()
+        .id_salt("exchange_detail")
+        .max_height(detail_height)
         .show(ui, |ui| {
             match app.selected.and_then(|i| analysis.exchanges.get(i)) {
                 None => {
@@ -468,6 +499,8 @@ pub fn messages(app: &mut App, ui: &mut egui::Ui, report: &AnalysisReport) {
                 Some(ex) => exchange_detail(ui, ex),
             }
         });
+
+    app.selected = selected;
 }
 
 pub(crate) fn exchange_detail(ui: &mut egui::Ui, ex: &trace_core::Exchange) {
@@ -658,15 +691,35 @@ pub fn dids_dtc(ui: &mut egui::Ui, report: &AnalysisReport) {
         if report.did_reads.is_empty() {
             ui.label("(no UDS DID reads in this trace)");
         }
+        
+        // Compute bytes per read and total bytes from did_history
+        let mut bytes_per_read: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+        let mut total_bytes: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+        for h in &report.did_history {
+            for did_str in &h.dids {
+                if let Ok(did) = u16::from_str_radix(did_str.trim_start_matches("0x"), 16) {
+                    if let Some(resp) = &h.response {
+                        let bytes = resp.payload_hex.split_whitespace().count();
+                        *bytes_per_read.entry(did).or_insert(0) = bytes;
+                        *total_bytes.entry(did).or_insert(0) += bytes;
+                    }
+                }
+            }
+        }
+        
         TableBuilder::new(ui)
             .id_salt("did_table")
-            .column(Column::exact(70.0))
-            .column(Column::exact(240.0))
-            .column(Column::exact(60.0))
-            .column(Column::exact(420.0))
-            .column(Column::exact(140.0))
+            .striped(true)
+            .resizable(true)
+            .column(Column::initial(90.0).at_least(70.0))
+            .column(Column::initial(300.0).at_least(240.0))
+            .column(Column::initial(80.0).at_least(60.0))
+            .column(Column::initial(400.0).at_least(300.0))
+            .column(Column::initial(120.0).at_least(100.0))
+            .column(Column::initial(120.0).at_least(100.0))
+            .column(Column::initial(180.0).at_least(140.0))
             .header(20.0, |mut header| {
-                for title in ["DID", "Name", "Type", "Value", "Reads"] {
+                for title in ["DID", "Name", "Type", "Value", "Bytes/Read", "Total Bytes", "Reads"] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
@@ -700,7 +753,16 @@ pub fn dids_dtc(ui: &mut egui::Ui, report: &AnalysisReport) {
                         } else {
                             "—".into()
                         };
-                        ui.monospace(value);
+                        ui.add(egui::Label::new(value).wrap())
+                            .on_hover_text(&d.last_value_hex.clone().unwrap_or_default());
+                    });
+                    row.col(|ui| {
+                        let bpr = bytes_per_read.get(&d.did).copied().unwrap_or(0);
+                        ui.monospace(bpr.to_string());
+                    });
+                    row.col(|ui| {
+                        let tb = total_bytes.get(&d.did).copied().unwrap_or(0);
+                        ui.monospace(tb.to_string());
                     });
                     row.col(|ui| {
                         if d.negatives > 0 {
@@ -738,14 +800,15 @@ pub fn dids_dtc(ui: &mut egui::Ui, report: &AnalysisReport) {
             TableBuilder::new(ui)
                 .id_salt("j1939_dtc_table")
                 .striped(true)
-                .column(Column::exact(70.0))
-                .column(Column::exact(70.0))
-                .column(Column::exact(70.0))
-                .column(Column::exact(70.0))
-                .column(Column::exact(80.0))
-                .column(Column::exact(80.0))
-                .column(Column::exact(330.0))
-                .column(Column::remainder())
+                .resizable(true)
+                .column(Column::initial(90.0).at_least(70.0))
+                .column(Column::initial(90.0).at_least(70.0))
+                .column(Column::initial(90.0).at_least(70.0))
+                .column(Column::initial(90.0).at_least(70.0))
+                .column(Column::initial(100.0).at_least(80.0))
+                .column(Column::initial(100.0).at_least(80.0))
+                .column(Column::initial(400.0).at_least(330.0))
+                .column(Column::initial(200.0).at_least(150.0))
                 .header(20.0, |mut header| {
                     for title in [
                         "Message",
