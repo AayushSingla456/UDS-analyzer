@@ -160,7 +160,7 @@ impl ToolTextParser {
         }
 
         // --- id / data split ---
-        // Accelera export supports mixed layouts in one file:
+        // Diagnostic-tool exports support mixed layouts in one file:
         // - flag(0..=0x1F) + 4-byte 29-bit ID + data (J1939, channel 1)
         // - flag(0..=0x1F) + 2-byte 11-bit ID + data (UDS on 11-bit, channel 0)
         // - 4-byte 29-bit ID + data (no flag)

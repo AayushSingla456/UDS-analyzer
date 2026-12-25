@@ -28,20 +28,17 @@
 
 ## Quickstart & Building
 
-```powershell
-# Build release binaries
-cd C:\Users\aayus\Desktop\uds-trace-analyzer
+```bash
+# Build release binaries (from the repo root)
 cargo build --release
 
 # Run the GUI
-.\crates\uds-analyzer-gui\target\release\uds-analyzer-gui.exe
-# or: ./uds-analyzer-gui.exe from the repo root if using cargo run
+./target/release/uds-analyzer
+# (Windows: target\release\uds-analyzer.exe, or `cargo run -p uds-analyzer-gui`)
 
-# CLI example: analyze a trace
-& ".\crates\uds-analyzer-cli\target\release\uds-cli.exe" analyze "C:\Users\aayus\Desktop\uds-trace-analyzer\samples\2450K module trace 2.txt" > gui_output.txt 2>&1
+# CLI example: analyze a sample trace
+./target/release/uds-cli analyze "samples/2450K module trace 2.txt" > gui_output.txt
 ```
-
-> **Important:** PowerShell rejects bare `&&`/`||` and relative exe paths. Use `& "full\path\to\exe"` for separate commands.
 
 ---
 
@@ -65,8 +62,8 @@ uds-cli analyze TRACE [-d|--db DB] [-o|--output PATH] [--json] [--p2-star-unit M
 
 **Example (captures to `gui_output.txt`):**
 
-```powershell
-& "C:\Users\aayus\Desktop\uds-trace-analyzer\target\release\uds-cli.exe" analyze "C:\Users\aayus\Desktop\uds-trace-analyzer\samples\2450K module trace 2.txt" > gui_output.txt 2>&1
+```bash
+./target/release/uds-cli analyze "samples/2450K module trace 2.txt" > gui_output.txt
 ```
 
 
@@ -224,7 +221,7 @@ DID reads (55):
 Frames classified: 410358 diagnostic, 0 other CAN (retained, not UDS decoded)
 ```
 
-> **Location:** `C:\Users\aayus\Desktop\uds-trace-analyzer\gui_output.txt`
+> **Location:** `gui_output.txt` at the repository root.
 
 ---
 

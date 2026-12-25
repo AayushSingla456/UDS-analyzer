@@ -19,9 +19,9 @@ pub enum ParseError {
     Io(#[from] std::io::Error),
     #[error("line {line}: {msg}")]
     Line { line: usize, msg: String },
-    #[error("unrecognized trace format (supported: Accelera text, Vector ASC, candump, CSV/TSV, generic text)")]
+    #[error("unrecognized trace format (supported: diagnostic-tool text, Vector ASC, candump, CSV/TSV, generic text)")]
     UnknownFormat,
-    #[error("binary trace file detected (not supported yet; supported: Accelera text, Vector ASC, candump, CSV/TSV, generic text)")]
+    #[error("binary trace file detected (not supported yet; supported: diagnostic-tool text, Vector ASC, candump, CSV/TSV, generic text)")]
     BinaryUnsupported,
 }
 

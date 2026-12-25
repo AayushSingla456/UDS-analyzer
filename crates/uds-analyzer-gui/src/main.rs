@@ -302,7 +302,7 @@ impl eframe::App for App {
                         ui.add_space(12.0);
                         ui.label("Open a CAN/UDS diagnostic trace file to begin.");
                         ui.label(
-                            "Supports Accelera/tool text, Vector ASC, candump, CSV/TSV and generic text traces. \
+                            "Supports diagnostic-tool text, Vector ASC, candump, CSV/TSV and generic text traces. \
                              UDS/ISO-TP and generic CAN/J1939 traffic are analyzed.",
                         );
                     });
